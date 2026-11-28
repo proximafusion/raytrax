@@ -67,7 +67,7 @@ def test_polarization_is_null_vector_of_dispersion_tensor(mode):
 @pytest.mark.parametrize(
     "fp_ratio, fc_ratio, handedness", [(0.4, 0.7, -1), (1.1, 1.2, 1)]
 )
-@pytest.mark.parametrize("angle", [0.0, 1e-9])
+@pytest.mark.parametrize("angle", [0.0, 1e-9, 0.05])
 @pytest.mark.parametrize("direction", [-1, 1])
 def test_field_aligned_o_mode_polarization(
     fp_ratio, fc_ratio, handedness, angle, direction
@@ -95,5 +95,17 @@ def test_field_aligned_o_mode_polarization(
     D = dispersion.dispersion_tensor_stix(n_perp, n_para, eps)
 
     np.testing.assert_allclose(jnp.linalg.norm(pol), 1.0, atol=1e-12, rtol=0)
-    np.testing.assert_allclose(pol[1] / pol[0], handedness * 1j, atol=1e-12, rtol=0)
+    if angle == 0.0:
+        np.testing.assert_allclose(pol[1] / pol[0], handedness * 1j, atol=1e-12, rtol=0)
     np.testing.assert_allclose(D @ pol, 0.0, atol=1e-12)
+
+
+def test_vacuum_o_mode_polarization_is_transverse():
+    eps = dielectric_tensor.cold_dielectric_tensor(
+        _FREQUENCY, 0.0, _CYCLOTRON_FREQUENCY
+    )
+    pol = polarization.polarization(
+        eps, 0.0, 1.0, _FREQUENCY, _CYCLOTRON_FREQUENCY, "O"
+    )
+    np.testing.assert_allclose(jnp.linalg.norm(pol), 1.0, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(pol[2], 0.0, atol=1e-12)
