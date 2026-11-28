@@ -3,6 +3,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import scipy.special
+from scipy.constants import c
 from scipy.integrate import quad
 
 from raytrax.math import bessel
@@ -276,6 +277,38 @@ def test_absorption_coefficient_conditional_matches_full_above_threshold():
         )
     )
     np.testing.assert_allclose(alpha_cond, alpha_full, rtol=1e-12)
+
+
+def test_parallel_o_mode_absorption():
+    # The overdense O-mode root is right-circular, with cold power flux |N_para|.
+    plasma_frequency = 1.1 * _FREQ
+    cyclotron_frequency = 1.2 * _FREQ
+    density = (plasma_frequency / quantities.electron_plasma_frequency(1.0)) ** 2
+    field = cyclotron_frequency / quantities.electron_cyclotron_frequency(1.0)
+    n_para = jnp.sqrt(
+        1 - (plasma_frequency / _FREQ) ** 2 / (1 - cyclotron_frequency / _FREQ)
+    )
+    circular = jnp.array([1.0, 1j, 0.0]) / jnp.sqrt(2.0)
+    eAe = absorption.anti_hermitian_dielectric_form(
+        plasma_frequency=plasma_frequency,
+        cyclotron_frequency=cyclotron_frequency,
+        frequency=_FREQ,
+        refractive_index_para=n_para,
+        refractive_index_perp=0.0,
+        thermal_velocity=quantities.normalized_electron_thermal_velocity(3.0),
+        polarization_vector=circular,
+    )
+    expected = 2 * jnp.pi * _FREQ / c * eAe / n_para
+    alpha = absorption.absorption_coefficient_conditional(
+        refractive_index=jnp.array([0.0, 0.0, n_para]),
+        magnetic_field=jnp.array([0.0, 0.0, field]),
+        electron_density_1e20_per_m3=density,
+        electron_temperature_keV=3.0,
+        frequency=_FREQ,
+        mode="O",
+    )
+    assert expected > 0.0
+    np.testing.assert_allclose(alpha, expected, rtol=1e-10, atol=0.0)
 
 
 def test_absorption_coefficient_conditional_respects_max_harmonic():
