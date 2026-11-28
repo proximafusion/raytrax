@@ -21,6 +21,8 @@ def test_dispersion_controller_preserves_smooth_flow_gradient(monkeypatch):
             value=jnp.sum(y[:6] ** 2) - 1,
             frequency_scale=jnp.asarray(-2.0),
             velocity=jnp.array([y[3], 0.0, 0.0]),
+            cyclotron_ratio=jnp.asarray(0.0),
+            resonance_width=jnp.asarray(0.0),
         ),
     )
 
@@ -28,6 +30,8 @@ def test_dispersion_controller_preserves_smooth_flow_gradient(monkeypatch):
         # Harmonic oscillator: x^2 + p^2 is conserved; tau integrates x^2 and the
         # arc length |dx/dt|.
         return jnp.array([y[3], 0.0, 0.0, -y[0], 0.0, 0.0, y[0] ** 2, jnp.abs(y[3])])
+
+    setting = ray.RaySetting(frequency=jnp.asarray(140e9), mode="O")
 
     def integral(theta, weight):
         controller = solver._DispersionAwareController(
@@ -41,6 +45,7 @@ def test_dispersion_controller_preserves_smooth_flow_gradient(monkeypatch):
             t1=0.5,
             dt0=0.1,
             y0=y0,
+            args=(setting, None, 1, None),
             stepsize_controller=controller,
             max_steps=4096,
         )
