@@ -4,6 +4,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from raytrax.math.faddeeva import plasma_dispersion_function as Z
 from raytrax.types import ScalarFloat
@@ -12,14 +13,58 @@ from raytrax.types import ScalarFloat
 # a tiny threshold to avoid literal 0/0 in the (z_plus - z_minus)/(2*psi) formula.
 _PSI_TOLERANCE_BASE = 1e-6
 
-# Upward recurrence (q≥2): F_q = (1 + phi²·F_{q-2} - (q-1.5)·F_{q-1}) / psi²
-# has catastrophic cancellation as psi→0 (error amplifies as ε/psi^{2q} per step,
-# blowing up F_{7/2} by ×20000 at psi=5e-5). Switch to the psi=0 approximation
-# (error O(psi²) < 0.25%) for psi below this threshold.
-_PSI_TOLERANCE_RECUR = 0.05
+# Backward compatibility for callers that referenced the old recurrence threshold.
+_PSI_TOLERANCE = _PSI_TOLERANCE_RECUR = 0.05
 
-# Keep the old name as an alias so external references don't break.
-_PSI_TOLERANCE = _PSI_TOLERANCE_RECUR
+
+def _integrate_orders(psi, phi, q_max):
+    """Integrate the higher orders on the Landau contour for real Doppler shift."""
+    # With p = psi² at fixed phi, F_(nu+1) = (1 + d/dp) F_nu.
+    # The Z-function expression for F_(3/2) is the Gaussian integral of
+    # -d / sqrt(pi), where d = 1 / ((t + phi)² - p). Differentiation under
+    # the integral gives P_0 = d, P_n = d (1 + n P_(n-1)).
+    psi, phi = jnp.broadcast_arrays(psi, phi)
+    psi = psi[..., None]
+    upper = jnp.imag(phi) > 0
+    lower_phi = jnp.where(upper, -phi, phi)[..., None]
+    # Shift below the poles. The Gaussian is negligible beyond nine thermal
+    # widths. Increase the resolution for the repeated poles at higher orders.
+    shift = max(2.0, np.sqrt(q_max / 3))
+    panels = int(np.ceil(9 * (40 + 4 * q_max) / (2 * np.pi * shift)))
+    grid = np.linspace(-9.0, 9.0, 2 * panels + 1) - 1j * shift
+    weights = jnp.asarray(-np.exp(-(grid**2)) * (9 / panels) / np.sqrt(np.pi))
+    d = 1 / ((jnp.asarray(grid) + lower_phi) ** 2 - psi**2)
+
+    # The residue on the real phi axis gives the absorptive part. Integrate
+    # it separately to retain exponentially weak damping in the wings. The
+    # same residue continues the result to the other sheet for Im(phi) > 0.
+    pole = jnp.where(jnp.imag(phi) >= 0, phi, 0.0)[..., None]
+    nodes, gauss_weights = np.polynomial.legendre.leggauss(max(32, q_max + 12))
+    slope = 2 * psi * pole
+    sign = jnp.where(jnp.real(slope) < 0, -1.0, 1.0)
+    # Measure distance from the endpoint with the largest integrand. Truncate
+    # only the exponentially small tail when the angular peak is narrow.
+    width = jnp.minimum(2.0, (3 * q_max + 48) / jnp.maximum(abs(jnp.real(slope)), 1.0))
+    x = width * jnp.asarray((nodes + 1) / 2)
+    angular = (
+        -np.sqrt(np.pi)
+        * pole
+        * width
+        * jnp.asarray(gauss_weights / 2)
+        * jnp.exp(-((pole - sign * psi) ** 2) - sign * slope * x)
+    )
+    angular_factor = pole**2 * x * (2 - x)
+    polynomial = d
+    result = []
+    for n in range(1, q_max):
+        polynomial = d * (1 + n * polynomial)
+        angular = angular * angular_factor / n
+        value = jnp.sum(weights * polynomial, axis=-1)
+        residue = jnp.sum(angular, axis=-1)
+        value = jnp.where(jnp.real(phi) == 0, value.real, value)
+        value = jnp.where(jnp.imag(phi) == 0, value.real + 1j * residue.real, value)
+        result.append(jnp.where(upper, value + 2j * residue, value))
+    return result
 
 
 @functools.partial(jax.jit, static_argnames=["q_max"])
@@ -28,16 +73,11 @@ def _shkarofsky_sequence(
     phi: ScalarFloat,
     q_max: int,
 ) -> list:
-    """Compute F_{q+1/2} for q=0..q_max with a single iterative recurrence pass."""
+    """Compute F_{q+1/2} for q=0..q_max for real Doppler shift."""
     if q_max < 0:
         return []
 
-    # Base cases use a tight threshold: the nonzero formulas are well-conditioned
-    # for all psi down to ~1e-6; only at literal psi=0 do we get 0/0 in f1_nonzero.
     is_psi_zero_base = jnp.abs(psi) < _PSI_TOLERANCE_BASE
-    # Recurrence uses a wide threshold to avoid catastrophic cancellation in the
-    # psi² denominator (error amplifies as phi²/psi² per step).
-    is_psi_zero_recur = jnp.abs(psi) < _PSI_TOLERANCE_RECUR
 
     # F_{1/2} and F_{3/2}, eqs. 29-30 of Krivensky and Orefice (psi != 0).
     # One vectorized Z call for all arguments: each w(z) is a serial 40-term
@@ -63,23 +103,20 @@ def _shkarofsky_sequence(
     if q_max == 1:
         return [f0, f1]
 
-    results = [f0, f1]
-    f_prev2 = f0
-    f_prev1 = f1
+    def upward():
+        # Eq. 26 is well conditioned when psi² dominates both coefficients.
+        values = [f0, f1]
+        for q in range(2, q_max + 1):
+            values.append((1 + phi**2 * values[-2] - (q - 1.5) * values[-1]) / psi**2)
+        return values[2:]
 
-    for q in range(2, q_max + 1):
-        # Upward recurrence, eq. 26, psi != 0 branch.
-        p = q - 2
-        f_nonzero = (1 + phi**2 * f_prev2 - (p + 0.5) * f_prev1) / (psi**2)
-        # psi -> 0 limit of eq. 26:
-        # F_{q+1/2} = (phi^2 * F_{q-1/2} + 1) / (q - 1/2)
-        f_zero = (phi**2 * f_prev1 + 1.0) / (q - 0.5)
-        f_q = jnp.where(is_psi_zero_recur, f_zero, f_nonzero)
-        results.append(f_q)
-        f_prev2 = f_prev1
-        f_prev1 = f_q
-
-    return results
+    well_conditioned = (jnp.abs(psi) ** 2 >= jnp.maximum(q_max, jnp.abs(phi) ** 2)) & (
+        phi != 0
+    )
+    higher = jax.lax.cond(
+        jnp.all(well_conditioned), upward, lambda: _integrate_orders(psi, phi, q_max)
+    )
+    return [f0, f1, *higher]
 
 
 def shkarofsky(
@@ -92,10 +129,9 @@ def shkarofsky(
 ) -> list:
     r"""Compute Shkarofsky functions :math:`\mathcal{F}_{q+1/2}(s)` for q = 0, 1, ..., q_max.
 
-    Uses iterative upward recurrence from the two base cases (q=0, q=1),
-    requiring 3 plasma dispersion function evaluations per harmonic index,
-    regardless of q_max. Passing all harmonic indices as one array evaluates
-    them in a single vectorized call.
+    Computes the two Z-function base cases and uses upward recurrence where
+    it is well conditioned. Elsewhere the higher orders are integrated on a
+    shifted Gaussian contour. Harmonic indices may be evaluated together.
 
     The function is defined as
 
