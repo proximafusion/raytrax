@@ -168,6 +168,38 @@ def test_default_tolerances_resolve_narrow_deposition(
     )
 
 
+@pytest.mark.parametrize("launch_r", [4.025, 4.029])
+def test_o_mode_reflects_at_narrow_overdense_layer(
+    tokamak_magnetic_configuration, launch_r
+):
+    """Moving the launch along the same vacuum ray preserves its O-mode turning point."""
+    frequency = 70.4e9
+    rho = np.linspace(0.0, 1.0, 4001)
+    t = np.clip((0.67 - rho) / 0.20, 0.0, 1.0)
+    background = 0.44 * t**2 * (3 - 2 * t) + 0.12 * (1 - rho**2) ** 2
+    x = np.clip((rho - 0.745) / 0.008, -1.0, 1.0)
+    density_ratio = background + 2.4 * np.cos(0.5 * np.pi * x) ** 2
+    critical_density = (frequency / quantities.electron_plasma_frequency(1.0)) ** 2
+    profiles = RadialProfiles(
+        rho, critical_density * density_ratio, 3.0 * (1 - rho**2) + 0.2
+    )
+    beam = Beam(
+        position=jnp.array([launch_r, 0.0, 0.0]),
+        direction=jnp.array([-1.0, 0.0, 0.0]),
+        frequency=frequency,
+        mode="O",
+        power=1e6,
+    )
+    result = trace(tokamak_magnetic_configuration, profiles, beam)
+    # N_perp^2 = 1 - n_e/n_crit. Its outer zero is at R = 3.7494761 m.
+    radius = np.asarray(result.beam_profile.position)[:, 0]
+    np.testing.assert_allclose(radius.min(), 3.7494761, rtol=0, atol=2e-5)
+    assert radius[-1] > launch_r
+    assert result.launched_on_hamiltonian
+    assert not result.incomplete
+    assert result.absorbed_power == 0
+
+
 def test_ray_stays_on_dispersion_surface_with_finite_edge_density(
     tokamak_magnetic_configuration,
 ):
