@@ -17,10 +17,11 @@ def test_dispersion_controller_preserves_smooth_flow_gradient(monkeypatch):
     monkeypatch.setattr(
         solver,
         "_hamiltonian_scale",
-        lambda y, args: solver._HamiltonianScale(
+        lambda y, args, cutoffs=None: solver._HamiltonianScale(
             value=jnp.sum(y[:6] ** 2) - 1,
             frequency_scale=jnp.asarray(-2.0),
             velocity=jnp.array([y[3], 0.0, 0.0]),
+            subcritical_region=jnp.asarray(-1, dtype=jnp.int32),
         ),
     )
 
