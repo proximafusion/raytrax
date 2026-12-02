@@ -82,14 +82,11 @@ All tensors in this section are expressed in **Stix coordinates**: the $z$ axis 
 
 $$\boldsymbol{\mathsf{D}} = \begin{pmatrix} \varepsilon_{xx} - N_\parallel^2 & \varepsilon_{xy} & \varepsilon_{xz} + N_\perp N_\parallel \\ \varepsilon_{yx} & \varepsilon_{yy} - N^2 & \varepsilon_{yz} \\ \varepsilon_{zx} + N_\perp N_\parallel & \varepsilon_{zy} & \varepsilon_{zz} - N_\perp^2 \end{pmatrix}$$
 
-The polarization vector is a solution of $\boldsymbol{\mathsf{D}} \cdot \hat{\boldsymbol{e}} = 0$. Raytrax fixes the component that dominates for quasi-perpendicular propagation and solves a $2\times 2$ subsystem for the other two:
+On the dispersion surface the polarization vector satisfies $\boldsymbol{\mathsf D}\hat{\boldsymbol e}=0$. The ray trajectory supplies the cold refractive index. At this index the warm dispersion tensor can have full rank, so Raytrax uses two wave equations to determine the polarization. [Ray tracing](ray-tracing.md)
 
-- **O mode**: $e_z = 1$; $e_x$ and $e_y$ follow from the first and second rows.
-- **X mode**: $e_y = 1$; $e_x$ and $e_z$ follow from the first and third rows.
+For O mode, the first equation is Gauss's law, $\boldsymbol N\cdot\boldsymbol\varepsilon_r\hat{\boldsymbol e}=0$. The second is the circular projection $(1,ih,0)\boldsymbol{\mathsf D}\hat{\boldsymbol e}=0$, where $h=-1$ for $N^2\leq 1$ and $h=+1$ for $N^2>1$. For parallel propagation the propagating cold O branch is left-circular below the plasma cutoff density and right-circular above it. These two equations then give $e_z=0$ and $e_y=ih\,e_x$. For perpendicular propagation they reduce to the first two rows of $\boldsymbol{\mathsf D}$.
 
-The result is then normalized to $|\hat{\boldsymbol{e}}| = 1$.
-
-The refractive index $\boldsymbol{N}$ at which $\boldsymbol{\mathsf{D}}$ is evaluated comes from the ray trajectory, which is traced with the cold plasma Hamiltonian (see [ray tracing](ray-tracing.md)). It therefore does not satisfy the dispersion relation of the warm tensor exactly, and the equation that is left out is not satisfied exactly either. Selecting a $2\times 2$ subsystem gives a well-defined polarization vector in this situation.
+For X mode, Raytrax sets $e_y=1$ and solves the first and third rows for $e_x$ and $e_z$. Both polarizations are normalized to $|\hat{\boldsymbol e}|=1$.
 
 It is implemented in [`polarization`][raytrax.physics.polarization.polarization].
 

@@ -20,9 +20,9 @@ def polarization(
 ) -> jt.Complex[jax.Array, "3"]:
     """Compute the normalized polarization vector in Stix coordinates.
 
-    Solves the 2x2 subsystem of the dispersion tensor: for O-mode, Ez is
-    fixed to 1 and (Ex, Ey) are determined; for X-mode, Ey is fixed to 1
-    and (Ex, Ez) are determined. The result is normalised to unit length.
+    The O-mode solve enforces Gauss's law and the transverse wave equation
+    projected onto the opposite circular polarization. For X-mode, Ey is fixed
+    to 1. The result is normalized to unit length.
 
     Args:
         dielectric_tensor: Dielectric tensor as a 3x3 complex array.
@@ -45,10 +45,23 @@ def polarization(
     )
 
     def solve_o_mode():
-        denom = (-D[0, 0]) * (-D[1, 1]) + D[0, 1] ** 2
-        ex = -((-D[1, 1]) * (-D[0, 2]) - D[0, 1] * D[1, 2]) / denom
-        ey = ((-D[0, 0]) * D[1, 2] + (-D[0, 2]) * D[0, 1]) / denom
-        return jnp.array([ex, ey, 1.0 + 0.0j], dtype=jnp.complex128)
+        # On the propagating cold O branch N^2 < 1 for X < 1 (left circular
+        # at parallel incidence) and N^2 > 1 for X > 1 (right circular).
+        n_para = refractive_index_para
+        n_perp = jnp.where(
+            (refractive_index_perp == 0) & (n_para == 0), 1.0, refractive_index_perp
+        )
+        helicity = jnp.where(refractive_index_perp**2 + n_para**2 > 1, 1j, -1j)
+
+        # N . epsilon E = 0 and (1, helicity, 0) . D E = 0. At parallel
+        # incidence the second equation selects Ey = helicity * Ex even
+        # when the warm tensor is evaluated at the cold refractive index.
+        gauss = n_perp * dielectric_tensor[0] + n_para * dielectric_tensor[2]
+        transverse = D[0] + helicity * D[1]
+        vector = jnp.cross(gauss, transverse)
+        # At a degeneracy (e.g. vacuum) either transverse mode is allowed.
+        reference = jnp.array([n_para, helicity * n_para, -n_perp])
+        return jnp.where(jnp.all(vector == 0), reference, vector)
 
     def solve_x_mode():
         denom = (-D[0, 0]) * (-D[2, 2]) - (-D[0, 2]) ** 2
@@ -56,6 +69,5 @@ def polarization(
         ez = -(D[0, 1] * (-D[0, 2]) + D[1, 2] * (-D[0, 0])) / denom
         return jnp.array([ex, 1.0 + 0.0j, ez], dtype=jnp.complex128)
 
-    p_unnorm = jax.lax.cond(mode == "O", solve_o_mode, solve_x_mode)
-
+    p_unnorm = solve_o_mode() if mode == "O" else solve_x_mode()
     return p_unnorm / jnp.linalg.norm(p_unnorm)
