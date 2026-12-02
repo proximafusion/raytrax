@@ -4,7 +4,6 @@ import functools
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from raytrax.math.faddeeva import plasma_dispersion_function as Z
 from raytrax.types import ScalarFloat
@@ -13,58 +12,73 @@ from raytrax.types import ScalarFloat
 # a tiny threshold to avoid literal 0/0 in the (z_plus - z_minus)/(2*psi) formula.
 _PSI_TOLERANCE_BASE = 1e-6
 
-# Backward compatibility for callers that referenced the old recurrence threshold.
-_PSI_TOLERANCE = _PSI_TOLERANCE_RECUR = 0.05
+# Upward recurrence (q≥2): F_q = (1 + phi²·F_{q-2} - (q-1.5)·F_{q-1}) / psi²
+# multiplies an error by up to (q-1.5)/psi² per step. Below this psi the higher
+# orders come from their expansion in psi² about psi = 0 instead.
+_PSI_TOLERANCE_RECUR = 1.0
+
+# Keep the old name as an alias so external references don't break.
+_PSI_TOLERANCE = _PSI_TOLERANCE_RECUR
+
+# Terms of the expansion in psi². Below psi = 1 the first term left out is below 1e-16
+# of the sum.
+_SERIES_TERMS = 18
+
+# The upward recurrences, of eq. 26 and at psi = 0, multiply an error by up to
+# |phi²|/(q - 1/2) or |phi/psi| per step. Where |phi²| is at least
+# max(40, 2·(q_max + 10)) and 36·psi², the real parts of the higher orders recur
+# downward instead, from an estimate 10 orders above q_max, which divides an error by
+# at least that much per step.
+_DOWNWARD_EXTRA_ORDERS = 10
+_DOWNWARD_MIN_PHI_SQUARED = 40.0
+_DOWNWARD_MIN_PHI_OVER_PSI_SQUARED = 36.0
 
 
-def _integrate_orders(psi, phi, q_max):
-    """Integrate the higher orders on the Landau contour for real Doppler shift."""
-    # With p = psi² at fixed phi, F_(nu+1) = (1 + d/dp) F_nu.
-    # The Z-function expression for F_(3/2) is the Gaussian integral of
-    # -d / sqrt(pi), where d = 1 / ((t + phi)² - p). Differentiation under
-    # the integral gives P_0 = d, P_n = d (1 + n P_(n-1)).
-    psi, phi = jnp.broadcast_arrays(psi, phi)
-    psi = psi[..., None]
-    upper = jnp.imag(phi) > 0
-    lower_phi = jnp.where(upper, -phi, phi)[..., None]
-    # Shift below the poles. The Gaussian is negligible beyond nine thermal
-    # widths. Increase the resolution for the repeated poles at higher orders.
-    shift = max(2.0, np.sqrt(q_max / 3))
-    panels = int(np.ceil(9 * (40 + 4 * q_max) / (2 * np.pi * shift)))
-    grid = np.linspace(-9.0, 9.0, 2 * panels + 1) - 1j * shift
-    weights = jnp.asarray(-np.exp(-(grid**2)) * (9 / panels) / np.sqrt(np.pi))
-    d = 1 / ((jnp.asarray(grid) + lower_phi) ** 2 - psi**2)
+def _series_orders(p, phi2, f0_zero, f1_zero, q_max: int) -> list:
+    """F_{q+1/2} for q = 2..q_max from the expansion in p = psi² about psi = 0.
 
-    # The residue on the real phi axis gives the absorptive part. Integrate
-    # it separately to retain exponentially weak damping in the wings. The
-    # same residue continues the result to the other sheet for Im(phi) > 0.
-    pole = jnp.where(jnp.imag(phi) >= 0, phi, 0.0)[..., None]
-    nodes, gauss_weights = np.polynomial.legendre.leggauss(max(32, q_max + 12))
-    slope = 2 * psi * pole
-    sign = jnp.where(jnp.real(slope) < 0, -1.0, 1.0)
-    # Measure distance from the endpoint with the largest integrand. Truncate
-    # only the exponentially small tail when the angular peak is narrow.
-    width = jnp.minimum(2.0, (3 * q_max + 48) / jnp.maximum(abs(jnp.real(slope)), 1.0))
-    x = width * jnp.asarray((nodes + 1) / 2)
-    angular = (
-        -np.sqrt(np.pi)
-        * pole
-        * width
-        * jnp.asarray(gauss_weights / 2)
-        * jnp.exp(-((pole - sign * psi) ** 2) - sign * slope * x)
-    )
-    angular_factor = pole**2 * x * (2 - x)
-    polynomial = d
-    result = []
-    for n in range(1, q_max):
-        polynomial = d * (1 + n * polynomial)
-        angular = angular * angular_factor / n
-        value = jnp.sum(weights * polynomial, axis=-1)
-        residue = jnp.sum(angular, axis=-1)
-        value = jnp.where(jnp.real(phi) == 0, value.real, value)
-        value = jnp.where(jnp.imag(phi) == 0, value.real + 1j * residue.real, value)
-        result.append(jnp.where(upper, value + 2j * residue, value))
-    return result
+    Expanding exp(-p·t/(1+t)) in F_{q+1/2} = ∫ exp(phi²·t - p·t/(1+t)) (1+t)^-(q+1/2) dt
+    over t > 0, the integral for phi on the negative imaginary axis, gives
+    F_{q+1/2}(p) = exp(-p)·sum_k p^k/k!·F_{q+k+1/2}(0). The psi = 0 orders recur
+    upward, F_{m+1/2}(0) = (1 + phi²·F_{m-1/2}(0)) / (m - 1/2). With phi² real the
+    imaginary parts, the exponentially small damping in the wings, keep their
+    relative accuracy there.
+    """
+    zero = [f0_zero, f1_zero]
+    for m in range(2, q_max + _SERIES_TERMS + 1):
+        zero.append((1 + phi2 * zero[-1]) * (1 / (m - 0.5)))
+    weight = jnp.exp(-p)
+    orders = [weight * zero[q] for q in range(2, q_max + 1)]
+    for k in range(1, _SERIES_TERMS + 1):
+        weight = weight * p / k
+        orders = [
+            order + weight * zero[q + k]
+            for order, q in zip(orders, range(2, q_max + 1), strict=True)
+        ]
+    return orders
+
+
+def _downward_orders(p, phi2, q_max: int) -> list:
+    """F_{q+1/2} for q = 2..q_max from the recurrence of eq. 26 downward,
+    F_{q-3/2} = (psi²·F_{q+1/2} + (q-1.5)·F_{q-1/2} - 1) / phi².
+
+    It starts from F_{n+1/2} ≈ 1/s + (n + 2·psi² + 1/2)/s³ with
+    s = n + psi² + 1/2 - phi², the leading terms of the expansion for large |phi²|,
+    10 orders above q_max.
+    """
+
+    def estimate(n):
+        s = n + p + 0.5 - phi2
+        return 1 / s + (n + 2 * p + 0.5) / s**3
+
+    start = q_max + _DOWNWARD_EXTRA_ORDERS
+    later, current = estimate(start + 1), estimate(start)
+    inverse = 1 / phi2
+    orders = {}
+    for n in range(start + 1, 3, -1):
+        later, current = current, (p * later + (n - 1.5) * current - 1) * inverse
+        orders[n - 2] = current
+    return [orders[q] for q in range(2, q_max + 1)]
 
 
 @functools.partial(jax.jit, static_argnames=["q_max"])
@@ -73,10 +87,19 @@ def _shkarofsky_sequence(
     phi: ScalarFloat,
     q_max: int,
 ) -> list:
-    """Compute F_{q+1/2} for q=0..q_max for real Doppler shift."""
+    """Compute F_{q+1/2} for q=0..q_max.
+
+    psi is real and phi real or on the negative imaginary axis, as shkarofsky()
+    gives them. The orders above F_{3/2} recur upward from the two base cases where
+    psi ≥ 1, come from their expansion in psi² where psi < 1, and take their real
+    parts from the downward recurrence where |phi²| is large, see
+    _DOWNWARD_MIN_PHI_SQUARED.
+    """
     if q_max < 0:
         return []
 
+    # Base cases use a tight threshold: the nonzero formulas are well-conditioned
+    # for all psi down to ~1e-6; only at literal psi=0 do we get 0/0 in f1_nonzero.
     is_psi_zero_base = jnp.abs(psi) < _PSI_TOLERANCE_BASE
 
     # F_{1/2} and F_{3/2}, eqs. 29-30 of Krivensky and Orefice (psi != 0).
@@ -103,20 +126,41 @@ def _shkarofsky_sequence(
     if q_max == 1:
         return [f0, f1]
 
-    def upward():
-        # Eq. 26 is well conditioned when psi² dominates both coefficients.
-        values = [f0, f1]
-        for q in range(2, q_max + 1):
-            values.append((1 + phi**2 * values[-2] - (q - 1.5) * values[-1]) / psi**2)
-        return values[2:]
+    # psi² and phi² are real, so the recurrences below scale complex values by real
+    # factors.
+    p = jnp.real(psi) ** 2
+    phi2 = jnp.real(phi) ** 2 - jnp.imag(phi) ** 2
+    is_psi_small = jnp.abs(psi) < _PSI_TOLERANCE_RECUR
 
-    well_conditioned = (jnp.abs(psi) ** 2 >= jnp.maximum(q_max, jnp.abs(phi) ** 2)) & (
-        phi != 0
+    # Upward recurrence, eq. 26, psi != 0 branch, with a safe denominator below
+    # the threshold, where its values are not used.
+    inverse_p = 1 / jnp.where(is_psi_small, 1.0, p)
+    upward = [f0, f1]
+    for q in range(2, q_max + 1):
+        upward.append((1 + phi2 * upward[-2] - (q - 1.5) * upward[-1]) * inverse_p)
+    series = _series_orders(p, phi2, f0_zero, f1_zero, q_max)
+    nearer = [
+        jnp.where(is_psi_small, s, u) for s, u in zip(series, upward[2:], strict=True)
+    ]
+
+    # The imaginary parts stay those of the expansion or of the upward recurrence:
+    # zero for imaginary phi, exact for psi < 1, and exponentially small for real phi
+    # at |phi| ≥ 6·psi ≥ 6.
+    x = jnp.abs(phi2)
+    is_phi_large = (
+        (x >= max(_DOWNWARD_MIN_PHI_SQUARED, 2 * (q_max + _DOWNWARD_EXTRA_ORDERS)))
+        & (x >= _DOWNWARD_MIN_PHI_OVER_PSI_SQUARED * p)
+        & (jnp.imag(phi) <= 0)
     )
-    higher = jax.lax.cond(
-        jnp.all(well_conditioned), upward, lambda: _integrate_orders(psi, phi, q_max)
+    safe_phi2 = jnp.where(is_phi_large, phi2, -1.0)
+    downward = _downward_orders(p, safe_phi2, q_max)
+    higher = (
+        jnp.where(is_phi_large, d + 1j * jnp.imag(n), n)
+        for d, n in zip(downward, nearer, strict=True)
     )
-    return [f0, f1, *higher]
+    # Without the barrier XLA fuses the orders into each of their uses in the
+    # dielectric tensor and computes them again there.
+    return list(jax.lax.optimization_barrier((f0, f1, *higher)))
 
 
 def shkarofsky(
@@ -129,9 +173,11 @@ def shkarofsky(
 ) -> list:
     r"""Compute Shkarofsky functions :math:`\mathcal{F}_{q+1/2}(s)` for q = 0, 1, ..., q_max.
 
-    Computes the two Z-function base cases and uses upward recurrence where
-    it is well conditioned. Elsewhere the higher orders are integrated on a
-    shifted Gaussian contour. Harmonic indices may be evaluated together.
+    Computes the two base cases (q=0, q=1) from 3 plasma dispersion function
+    evaluations per harmonic index, regardless of q_max. The higher orders come
+    from the upward recurrence for psi ≥ 1, from their expansion in psi² for
+    psi < 1 and, for large |phi²|, from the downward recurrence. Passing all
+    harmonic indices as one array evaluates them in a single vectorized call.
 
     The function is defined as
 

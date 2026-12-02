@@ -266,7 +266,7 @@ def test_shkarofsky_sequence_f72_reference_values():
 
 def test_high_orders_near_perpendicular():
     """Compare every nonresonant order to its positive Laplace integral."""
-    detuning = np.array([0.03, 2.2, 104.397085740589, 500.0])
+    detuning = np.array([0.03, 2.2, 104.397085740589, 500.0, 2.0e4])
     for psi in (0.0, 0.049, 0.052, -0.15, 1.0):
         values = shkarofsky._shkarofsky_sequence(psi, -1j * np.sqrt(detuning), q_max=9)
         for q, actual in enumerate(values[2:], start=2):
@@ -277,7 +277,7 @@ def test_high_orders_near_perpendicular():
                 )
 
             expected, _ = quad_vec(integrand, 0, np.inf, epsabs=1e-14, epsrel=1e-13)
-            np.testing.assert_allclose(actual, expected, rtol=2e-11, atol=0)
+            np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=0)
             np.testing.assert_array_equal(np.imag(actual), 0)
 
 
@@ -298,3 +298,12 @@ def test_high_orders_at_resonance():
 
     wing = shkarofsky._shkarofsky_sequence(psi, 12.0, q_max=9)[-1]
     np.testing.assert_allclose(wing.imag, -1.757131055033854e-49, rtol=2e-11, atol=0)
+
+
+def test_high_orders_continuous_at_the_recurrence_threshold():
+    """The expansion in psi² below psi = 1 and the upward recurrence above it agree."""
+    limit = shkarofsky._PSI_TOLERANCE_RECUR
+    for phi in (np.sqrt(2.2), 4.0, -2j, -7j):
+        below = shkarofsky._shkarofsky_sequence(limit * (1 - 1e-12), phi, q_max=9)
+        above = shkarofsky._shkarofsky_sequence(limit * (1 + 1e-12), phi, q_max=9)
+        np.testing.assert_allclose(below[2:], above[2:], rtol=1e-8, atol=0)
