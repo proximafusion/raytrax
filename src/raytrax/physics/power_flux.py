@@ -188,22 +188,35 @@ def cold_power_flux_vector_stix(
     Returns:
         Power flux vector $\mathbf{F} = -\tfrac{1}{2}\,\partial_\mathbf{N}(e^* D^H_\mathrm{cold} e)$.
     """
-    eps = dielectric_tensor_module.cold_dielectric_tensor(
-        frequency=frequency,
-        plasma_frequency=plasma_frequency,
-        cyclotron_frequency=cyclotron_frequency,
-    )
-    polarization_vector = polarization_module.polarization(
-        dielectric_tensor=eps,
-        refractive_index_perp=refractive_index_perp,
-        refractive_index_para=refractive_index_para,
-        frequency=frequency,
-        cyclotron_frequency=cyclotron_frequency,
-        mode=mode,
-    )
-    refractive_index = jnp.array(
-        [refractive_index_perp, 0.0, refractive_index_para], dtype=jnp.float64
-    )
-    return refractive_index - jnp.real(
-        polarization_vector.conj() * jnp.dot(refractive_index, polarization_vector)
-    )
+    n_perp = jnp.asarray(refractive_index_perp, dtype=jnp.float64)
+    n_par = jnp.asarray(refractive_index_para, dtype=jnp.float64)
+    frequency = jnp.asarray(frequency, dtype=jnp.float64)
+    n2 = n_perp**2 + n_par**2
+    X = (plasma_frequency / frequency) ** 2
+    Y = cyclotron_frequency / frequency
+    scale = (1 - Y) * (1 + Y)
+    xy = X * Y
+    coupling = n_perp * n_par
+
+    # Write E = (ex, i ey, ez). Cofactors of the cold wave matrix give this
+    # vector up to scale. Cancel the common 1/(1 - Y²) algebraically using
+    # S² - D² = R L, so the flux has its finite limit at the fundamental.
+    if mode == "O":
+        yy = scale * (1 - n2) - X
+        ex = -coupling * yy
+        ey = -coupling * xy
+        ez = (1 - n_par**2) * yy - X * (1 - n2 - X)
+    elif mode == "X":
+        zz = 1 - X - n_perp**2
+        ex = zz * xy
+        ey = zz * (scale * (1 - n_par**2) - X) - scale * coupling**2
+        ez = -coupling * xy
+    else:
+        raise ValueError(f"mode must be 'X' or 'O', got {mode!r}.")
+
+    norm2 = ex**2 + ey**2 + ez**2
+    # Both electromagnetic modes are transverse in vacuum and along B.
+    transverse = (X == 0) | (n_perp == 0)
+    dot = jnp.where(transverse, 0.0, n_perp * ex + n_par * ez)
+    projection = dot / jnp.where(norm2 > 0, norm2, 1.0)
+    return jnp.array([n_perp - ex * projection, 0.0, n_par - ez * projection])
