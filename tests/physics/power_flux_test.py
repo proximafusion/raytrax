@@ -131,3 +131,30 @@ def test_cold_power_flux_closed_form_matches_derivative_on_dispersion_surface(
     np.testing.assert_allclose(
         closed_form, -0.5 * jax.grad(hamiltonian)(refractive_index), atol=1e-12
     )
+
+
+@pytest.mark.parametrize("mode", ["O", "X"])
+@pytest.mark.parametrize("n_par", [-0.45, 0.0, 0.45])
+def test_cold_flux_at_fundamental(mode, n_par):
+    """At Y=1 the finite polarization obeys Ey=-i Ex and the axial wave equation."""
+    X = 0.23
+    P = 1 - X
+    L = 1 - X / 2
+    # The finite wave matrix in the left-circular and axial subspace gives
+    # u² - (2L + P - N_parallel²) u + 2(L - N_parallel²)P = 0, u=N_perp².
+    roots = np.sort(np.roots([1, -(2 * L + P - n_par**2), 2 * (L - n_par**2) * P]))
+    u = roots[0 if mode == "O" else 1]
+    n_perp = np.sqrt(u)
+    n = np.array([n_perp, 0.0, n_par])
+    if n_par == 0 and mode == "O":
+        e = np.array([0.0, 0.0, 1.0])
+    else:
+        ex = u - P
+        e = np.array([ex, -1j * ex, n_perp * n_par])
+        e /= np.linalg.norm(e)
+    expected = n - np.real(e.conj() * np.dot(n, e))
+    for y in (1.0 - 1e-12, 1.0, 1.0 + 1e-12):
+        actual = power_flux.cold_power_flux_vector_stix(
+            n_perp, n_par, 1.0, np.sqrt(X), y, mode
+        )
+        np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-12)
