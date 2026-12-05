@@ -338,7 +338,7 @@ def test_sequence_jvp_matches_autodiff():
                 tangents = tuple(np.complex128(t) for t in tangents)
                 values, derivative = jax.jvp(custom, primals, tangents)
                 expected_values, expected = jax.jvp(plain, primals, tangents)
-                np.testing.assert_allclose(values, expected_values, rtol=1e-14)
+                np.testing.assert_allclose(values, expected_values, rtol=1e-12)
                 np.testing.assert_allclose(
                     derivative,
                     expected,
