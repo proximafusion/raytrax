@@ -87,7 +87,52 @@ def _shkarofsky_sequence(
     phi: ScalarFloat,
     q_max: int,
 ) -> list:
-    """Compute F_{q+1/2} for q=0..q_max.
+    """Compute F_{q+1/2} for q=0..q_max, see _sequence_values."""
+    return list(_sequence(psi, phi, q_max))
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
+def _sequence(psi, phi, q_max: int) -> tuple:
+    # One order more than needed, also without differentiation, so that the
+    # values agree with those of _sequence_jvp: the downward recurrence starts
+    # q_max + _DOWNWARD_EXTRA_ORDERS above the lowest order.
+    return tuple(_sequence_values(psi, phi, q_max + 1, keep=q_max + 1))
+
+
+@_sequence.defjvp
+def _sequence_jvp(q_max: int, primals, tangents):
+    """Derivatives from the orders themselves, so that differentiation does not run
+    through the series and recurrences of _sequence_values.
+
+    By the Laplace integral, dF_{q+1/2}/dpsi = 2 psi (F_{q+3/2} - F_{q+1/2}) and
+    dF_{q+1/2}/dphi = 2 phi (F_{q-1/2} - F_{q+1/2}).
+    """
+    psi, phi = primals
+    psi_dot, phi_dot = tangents
+    orders = _sequence_values(psi, phi, q_max + 1)
+    p_dot = 2 * psi * psi_dot
+    phi2_dot = 2 * phi * phi_dot
+    # F_{-1/2} from eq. 26 at q = 1: psi² F_{3/2} = 1 + phi² F_{-1/2} + F_{1/2} / 2.
+    # At phi = 0 F_{1/2} itself diverges; the safe denominator only avoids 0/0.
+    safe_phi = jnp.where(phi == 0, 1.0, phi)
+    lower = (psi**2 * orders[1] - 1 - 0.5 * orders[0]) / safe_phi**2
+    values, values_dot = [], []
+    for q in range(q_max + 1):
+        values.append(orders[q])
+        values_dot.append(
+            (orders[q + 1] - orders[q]) * p_dot + (lower - orders[q]) * phi2_dot
+        )
+        lower = orders[q]
+    return tuple(values), tuple(values_dot)
+
+
+def _sequence_values(
+    psi: ScalarFloat,
+    phi: ScalarFloat,
+    q_max: int,
+    keep: int | None = None,
+) -> list:
+    """Compute F_{q+1/2} for q=0..q_max, and return the first `keep` of them.
 
     psi is real and phi real or on the negative imaginary axis, as shkarofsky()
     gives them. The orders above F_{3/2} recur upward from the two base cases where
@@ -122,9 +167,9 @@ def _shkarofsky_sequence(
     f1 = jnp.where(is_psi_zero_base, f1_zero, f1_nonzero)
 
     if q_max == 0:
-        return [f0]
+        return [f0][:keep]
     if q_max == 1:
-        return [f0, f1]
+        return [f0, f1][:keep]
 
     # psi² and phi² are real, so the recurrences below scale complex values by real
     # factors.
@@ -159,8 +204,11 @@ def _shkarofsky_sequence(
         for d, n in zip(downward, nearer, strict=True)
     )
     # Without the barrier XLA fuses the orders into each of their uses in the
-    # dielectric tensor and computes them again there.
-    return list(jax.lax.optimization_barrier((f0, f1, *higher)))
+    # dielectric tensor and computes them again there. The orders pass it as one
+    # array: as separate arrays, or with an order that is not used, they make
+    # jax.vmap about twice as slow.
+    orders = jnp.stack(jnp.broadcast_arrays(f0, f1, *higher))[:keep]
+    return list(jax.lax.optimization_barrier(orders))
 
 
 def shkarofsky(

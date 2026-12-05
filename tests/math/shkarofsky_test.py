@@ -307,3 +307,70 @@ def test_high_orders_continuous_at_the_recurrence_threshold():
         below = shkarofsky._shkarofsky_sequence(limit * (1 - 1e-12), phi, q_max=9)
         above = shkarofsky._shkarofsky_sequence(limit * (1 + 1e-12), phi, q_max=9)
         np.testing.assert_allclose(below[2:], above[2:], rtol=1e-8, atol=0)
+
+
+# psi on both sides of the switch to the series at psi = 1; phi resonant (real),
+# nonresonant (negative imaginary) and in the range of the downward recurrence.
+_JVP_PSI = (0.0, 0.3, 0.999, 1.001, 2.5)
+_JVP_PHI = (np.sqrt(2.2), 4.0, 12.0, -0.1j, -2j, -7j, -40j)
+
+
+def _phi_direction(phi):
+    """A tangent of phi along the axis it lies on, as shkarofsky() moves it."""
+    return 1.0 + 0j if np.imag(phi) == 0 else -1j
+
+
+def test_sequence_jvp_matches_autodiff():
+    """The derivative identities in _sequence_jvp agree with autodiff of the orders."""
+    q_max = 7
+
+    def custom(psi, phi):
+        return jax.numpy.stack(shkarofsky._shkarofsky_sequence(psi, phi, q_max=q_max))
+
+    def plain(psi, phi):
+        values = shkarofsky._sequence_values(psi, phi, q_max + 1, keep=q_max + 1)
+        return jax.numpy.stack(values)
+
+    for psi in _JVP_PSI:
+        for phi in _JVP_PHI:
+            primals = (np.complex128(psi), np.complex128(phi))
+            for tangents in ((1.0 + 0j, 0j), (0j, _phi_direction(phi))):
+                tangents = tuple(np.complex128(t) for t in tangents)
+                values, derivative = jax.jvp(custom, primals, tangents)
+                expected_values, expected = jax.jvp(plain, primals, tangents)
+                np.testing.assert_allclose(values, expected_values, rtol=1e-14)
+                np.testing.assert_allclose(
+                    derivative,
+                    expected,
+                    rtol=1e-6,
+                    atol=1e-12 * float(np.max(np.abs(expected))),
+                    err_msg=f"psi={psi}, phi={phi}, tangents={tangents}",
+                )
+
+
+def test_sequence_gradient_matches_finite_differences():
+    """Reverse mode through the custom JVP agrees with central differences."""
+    q_max = 7
+    weights = np.linspace(1.0, 2.0, q_max + 1)
+
+    def scalar(x, phi_direction):
+        psi, t = x
+        phi = phi0 + t * phi_direction
+        orders = jax.numpy.stack(
+            shkarofsky._shkarofsky_sequence(psi + 0j, phi, q_max=q_max)
+        )
+        return jax.numpy.sum(weights[:, None] * (orders.real + orders.imag))
+
+    step = 1e-6
+    for psi in (0.3, 2.5):
+        for phi0 in (np.complex128(np.sqrt(2.2)), np.complex128(-7j)):
+            direction = _phi_direction(phi0)
+            x = np.array([psi, 0.0])
+            gradient = jax.grad(scalar)(x, direction)
+            for i in range(2):
+                dx = np.zeros(2)
+                dx[i] = step
+                expected = (scalar(x + dx, direction) - scalar(x - dx, direction)) / (
+                    2 * step
+                )
+                np.testing.assert_allclose(gradient[i], expected, rtol=1e-6)
