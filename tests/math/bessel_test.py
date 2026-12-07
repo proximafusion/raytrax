@@ -129,16 +129,45 @@ def test_kve_jax_derivative(v):
 @pytest.mark.parametrize("v", [-5, -1, 0, 1, 2, 3, 5, 10])
 def test_jv_jax_large_argument(v):
     """jv_jax stays accurate beyond the ascending power-series range."""
-    z = jnp.array([-100.0, -25.0, 6.0, 10.0, 15.0, 20.0, 25.0, 40.0, 100.0, 1000.0])
+    z = jnp.array(
+        [
+            -100.0,
+            -25.0,
+            6.0,
+            7.99,
+            8.0,
+            8.01,
+            10.0,
+            15.0,
+            20.0,
+            25.0,
+            40.0,
+            100.0,
+            1000.0,
+        ]
+    )
     got = np.asarray(jax.vmap(lambda zi: jv_jax(v, zi))(z))
     np.testing.assert_allclose(got, scipy_jv(v, np.asarray(z)), rtol=0, atol=1e-13)
 
 
-@pytest.mark.parametrize("order", [0, 1, 2, 3, 5])
+@pytest.mark.parametrize("order", [0, 1, 2, 3, 5, 10])
 def test_jv_series_q_and_gradient_across_regimes(order):
     """jv_series_q and its derivative match S_n(q) and -S_{n+1}(q) for all q >= 0."""
     q = jnp.array(
-        [0.0, 1e-6, 4.0, 8.99, 9.0, 9.01, 25.0, 99.9, 100.0, 100.1, 400.0, 2500.0]
+        [
+            0.0,
+            1e-6,
+            4.0,
+            15.99,
+            16.0,
+            16.01,
+            24.99,
+            25.0,
+            25.01,
+            100.0,
+            400.0,
+            2500.0,
+        ]
     )
     got = np.asarray(jax.vmap(lambda qi: jv_series_q(order, qi))(q))
     q_np = np.asarray(q)
