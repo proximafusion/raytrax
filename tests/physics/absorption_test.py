@@ -285,7 +285,7 @@ def test_absorption_coefficient_conditional_matches_full_above_threshold():
     np.testing.assert_allclose(alpha_cond, alpha_full, rtol=1e-12)
 
 
-@pytest.mark.parametrize("theta", [0.0, 2e-8, 1e-5])
+@pytest.mark.parametrize("theta", [0.0, 1e-16, 2e-8, 1e-5])
 def test_parallel_o_mode_absorption(theta):
     # The overdense O-mode root is right-circular, with cold power flux |N_para|.
     plasma_frequency = 1.1 * _FREQ
