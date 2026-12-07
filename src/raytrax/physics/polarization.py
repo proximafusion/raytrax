@@ -51,6 +51,8 @@ def polarization(
         n_perp = jnp.where(
             (refractive_index_perp == 0) & (n_para == 0), 1.0, refractive_index_perp
         )
+        # The helicity can switch at N^2 = 1 only at X = 0 or X = 1,
+        # where there is no absorption.
         helicity = jnp.where(refractive_index_perp**2 + n_para**2 > 1, 1j, -1j)
 
         # N . epsilon E = 0 and (1, helicity, 0) . D E = 0. At parallel
