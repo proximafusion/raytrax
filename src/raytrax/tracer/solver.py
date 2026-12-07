@@ -430,16 +430,6 @@ def _cond_terminate(t, y, args, **kwargs):
     )
 
 
-# Resolution of the arc-length stop: the root finder below places the end of the ray
-# within 1e-9 units of Hamiltonian time of max_arc_length, i.e. within nanometres. A
-# ray whose final arc length is within this tolerance of the cap was stopped by it.
-_ARC_LENGTH_TOLERANCE = 1e-6
-
-
-# The root find stops the ray where the condition crosses zero rather than at the end
-# of the step that crossed it, so the end of the ray does not jump with the step
-# placement. Bisection on the step's bracket always converges; Newton started at the
-# end of the step can diverge when rho is not monotonic along a long vacuum step.
 def _active_event(fn):
     # Diffrax sets every residual except the triggering event to zero.
     def scalar(t, args):
@@ -461,10 +451,19 @@ class _EventBisection(optx.Bisection):
         return super().step(_active_event(fn), y, args, options, state, tags)
 
 
-# The combined margin is negative before a vacuum launch enters rho < 1.05.
-# Check the arc limit independently there. If both cross within one step,
-# Diffrax selects the first event: the combined margin reaches the earlier stop.
+# Resolution of the arc-length stop: the root finder below places the end of the ray
+# within 1e-9 units of Hamiltonian time of max_arc_length, i.e. within nanometres. A
+# ray whose final arc length is within this tolerance of the cap was stopped by it.
+_ARC_LENGTH_TOLERANCE = 1e-6
+
+# The root find stops the ray where the condition crosses zero rather than at the end
+# of the step that crossed it, so the end of the ray does not jump with the step
+# placement. Bisection on the step's bracket always converges; Newton started at the
+# end of the step can diverge when rho is not monotonic along a long vacuum step.
 _event = diffrax.Event(
+    # The combined margin is negative before a vacuum launch enters rho < 1.05.
+    # Check the arc limit independently there. If both cross within one step,
+    # Diffrax selects the first event: the combined margin reaches the earlier stop.
     cond_fn=(_cond_terminate, _remaining_arc_length),
     root_finder=_EventBisection(rtol=1e-9, atol=1e-9, flip=True),  # type: ignore[call-arg]
     direction=(False, False),
