@@ -795,3 +795,30 @@ def test_quasilinear_diffusion_matches_bessel_form(harmonic):
     got = jax.vmap(polynomial_form)(*map(jnp.asarray, (u_par, u_perp, kappa, e)))
     # Relative to the largest value: Dql has zeros where |Pi . e| vanishes.
     np.testing.assert_allclose(got, expected, rtol=0, atol=1e-12 * np.max(expected))
+
+
+def test_fundamental_absorption_continuous_in_frequency():
+    """At oblique incidence the Doppler-broadened fundamental absorbs at Y = 1."""
+    field = jnp.array([0.0, 0.0, 4.0])
+    cyclotron = quantities.electron_cyclotron_frequency(4.0)
+    density = 0.23 * (cyclotron / quantities.electron_plasma_frequency(1.0)) ** 2
+    n_par = 0.45
+
+    def coefficient(ratio):
+        n_perp2 = dispersion.refractive_index_perp_squared_cold(
+            n_par**2, 0.23 * ratio**2, ratio, "O"
+        )
+        return absorption.absorption_coefficient_conditional(
+            jnp.array([jnp.sqrt(n_perp2), 0.0, n_par]),
+            field,
+            density,
+            5.0,
+            cyclotron / ratio,
+            "O",
+        )
+
+    lower, exact, upper = jax.jit(jax.vmap(coefficient))(
+        jnp.array([1.0 - 1e-7, 1.0, 1.0 + 1e-7])
+    )
+    assert lower > 0
+    np.testing.assert_allclose(exact, (lower + upper) / 2, rtol=1e-8)

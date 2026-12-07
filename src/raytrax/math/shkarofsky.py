@@ -13,13 +13,72 @@ from raytrax.types import ScalarFloat
 _PSI_TOLERANCE_BASE = 1e-6
 
 # Upward recurrence (q≥2): F_q = (1 + phi²·F_{q-2} - (q-1.5)·F_{q-1}) / psi²
-# has catastrophic cancellation as psi→0 (error amplifies as ε/psi^{2q} per step,
-# blowing up F_{7/2} by ×20000 at psi=5e-5). Switch to the psi=0 approximation
-# (error O(psi²) < 0.25%) for psi below this threshold.
-_PSI_TOLERANCE_RECUR = 0.05
+# multiplies an error by up to (q-1.5)/psi² per step. Below this psi the higher
+# orders come from their expansion in psi² about psi = 0 instead.
+_PSI_TOLERANCE_RECUR = 1.0
 
 # Keep the old name as an alias so external references don't break.
 _PSI_TOLERANCE = _PSI_TOLERANCE_RECUR
+
+# Terms of the expansion in psi². Below psi = 1 the first term left out is below 1e-16
+# of the sum.
+_SERIES_TERMS = 18
+
+# The upward recurrences, of eq. 26 and at psi = 0, multiply an error by up to
+# |phi²|/(q - 1/2) or |phi/psi| per step. Where |phi²| is at least
+# max(40, 2·(q_max + 10)) and 36·psi², the real parts of the higher orders recur
+# downward instead, from an estimate 10 orders above q_max, which divides an error by
+# at least that much per step.
+_DOWNWARD_EXTRA_ORDERS = 10
+_DOWNWARD_MIN_PHI_SQUARED = 40.0
+_DOWNWARD_MIN_PHI_OVER_PSI_SQUARED = 36.0
+
+
+def _series_orders(p, phi2, f0_zero, f1_zero, q_max: int) -> list:
+    """F_{q+1/2} for q = 2..q_max from the expansion in p = psi² about psi = 0.
+
+    Expanding exp(-p·t/(1+t)) in F_{q+1/2} = ∫ exp(phi²·t - p·t/(1+t)) (1+t)^-(q+1/2) dt
+    over t > 0, the integral for phi on the negative imaginary axis, gives
+    F_{q+1/2}(p) = exp(-p)·sum_k p^k/k!·F_{q+k+1/2}(0). The psi = 0 orders recur
+    upward, F_{m+1/2}(0) = (1 + phi²·F_{m-1/2}(0)) / (m - 1/2). With phi² real the
+    imaginary parts, the exponentially small damping in the wings, keep their
+    relative accuracy there.
+    """
+    zero = [f0_zero, f1_zero]
+    for m in range(2, q_max + _SERIES_TERMS + 1):
+        zero.append((1 + phi2 * zero[-1]) * (1 / (m - 0.5)))
+    weight = jnp.exp(-p)
+    orders = [weight * zero[q] for q in range(2, q_max + 1)]
+    for k in range(1, _SERIES_TERMS + 1):
+        weight = weight * p / k
+        orders = [
+            order + weight * zero[q + k]
+            for order, q in zip(orders, range(2, q_max + 1), strict=True)
+        ]
+    return orders
+
+
+def _downward_orders(p, phi2, q_max: int) -> list:
+    """F_{q+1/2} for q = 2..q_max from the recurrence of eq. 26 downward,
+    F_{q-3/2} = (psi²·F_{q+1/2} + (q-1.5)·F_{q-1/2} - 1) / phi².
+
+    It starts from F_{n+1/2} ≈ 1/s + (n + 2·psi² + 1/2)/s³ with
+    s = n + psi² + 1/2 - phi², the leading terms of the expansion for large |phi²|,
+    10 orders above q_max.
+    """
+
+    def estimate(n):
+        s = n + p + 0.5 - phi2
+        return 1 / s + (n + 2 * p + 0.5) / s**3
+
+    start = q_max + _DOWNWARD_EXTRA_ORDERS
+    later, current = estimate(start + 1), estimate(start)
+    inverse = 1 / phi2
+    orders = {}
+    for n in range(start + 1, 3, -1):
+        later, current = current, (p * later + (n - 1.5) * current - 1) * inverse
+        orders[n - 2] = current
+    return [orders[q] for q in range(2, q_max + 1)]
 
 
 @functools.partial(jax.jit, static_argnames=["q_max"])
@@ -28,16 +87,65 @@ def _shkarofsky_sequence(
     phi: ScalarFloat,
     q_max: int,
 ) -> list:
-    """Compute F_{q+1/2} for q=0..q_max with a single iterative recurrence pass."""
+    """Compute F_{q+1/2} for q=0..q_max, see _sequence_values."""
+    return list(_sequence(psi, phi, q_max))
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
+def _sequence(psi, phi, q_max: int) -> tuple:
+    # One order more than needed, also without differentiation, so that the
+    # values agree with those of _sequence_jvp: the downward recurrence starts
+    # q_max + _DOWNWARD_EXTRA_ORDERS above the lowest order.
+    return tuple(_sequence_values(psi, phi, q_max + 1, keep=q_max + 1))
+
+
+@_sequence.defjvp
+def _sequence_jvp(q_max: int, primals, tangents):
+    """Derivatives from the orders themselves, so that differentiation does not run
+    through the series and recurrences of _sequence_values.
+
+    By the Laplace integral, dF_{q+1/2}/dpsi = 2 psi (F_{q+3/2} - F_{q+1/2}) and
+    dF_{q+1/2}/dphi = 2 phi (F_{q-1/2} - F_{q+1/2}).
+    """
+    psi, phi = primals
+    psi_dot, phi_dot = tangents
+    orders = _sequence_values(psi, phi, q_max + 1)
+    p_dot = 2 * psi * psi_dot
+    phi2_dot = 2 * phi * phi_dot
+    # F_{-1/2} from eq. 26 at q = 1: psi² F_{3/2} = 1 + phi² F_{-1/2} + F_{1/2} / 2.
+    # At phi = 0 F_{1/2} itself diverges; the safe denominator only avoids 0/0.
+    safe_phi = jnp.where(phi == 0, 1.0, phi)
+    lower = (psi**2 * orders[1] - 1 - 0.5 * orders[0]) / safe_phi**2
+    values, values_dot = [], []
+    for q in range(q_max + 1):
+        values.append(orders[q])
+        values_dot.append(
+            (orders[q + 1] - orders[q]) * p_dot + (lower - orders[q]) * phi2_dot
+        )
+        lower = orders[q]
+    return tuple(values), tuple(values_dot)
+
+
+def _sequence_values(
+    psi: ScalarFloat,
+    phi: ScalarFloat,
+    q_max: int,
+    keep: int | None = None,
+) -> list:
+    """Compute F_{q+1/2} for q=0..q_max, and return the first `keep` of them.
+
+    psi is real and phi real or on the negative imaginary axis, as shkarofsky()
+    gives them. The orders above F_{3/2} recur upward from the two base cases where
+    psi ≥ 1, come from their expansion in psi² where psi < 1, and take their real
+    parts from the downward recurrence where |phi²| is large, see
+    _DOWNWARD_MIN_PHI_SQUARED.
+    """
     if q_max < 0:
         return []
 
     # Base cases use a tight threshold: the nonzero formulas are well-conditioned
     # for all psi down to ~1e-6; only at literal psi=0 do we get 0/0 in f1_nonzero.
     is_psi_zero_base = jnp.abs(psi) < _PSI_TOLERANCE_BASE
-    # Recurrence uses a wide threshold to avoid catastrophic cancellation in the
-    # psi² denominator (error amplifies as phi²/psi² per step).
-    is_psi_zero_recur = jnp.abs(psi) < _PSI_TOLERANCE_RECUR
 
     # F_{1/2} and F_{3/2}, eqs. 29-30 of Krivensky and Orefice (psi != 0).
     # One vectorized Z call for all arguments: each w(z) is a serial 40-term
@@ -59,27 +167,48 @@ def _shkarofsky_sequence(
     f1 = jnp.where(is_psi_zero_base, f1_zero, f1_nonzero)
 
     if q_max == 0:
-        return [f0]
+        return [f0][:keep]
     if q_max == 1:
-        return [f0, f1]
+        return [f0, f1][:keep]
 
-    results = [f0, f1]
-    f_prev2 = f0
-    f_prev1 = f1
+    # psi² and phi² are real, so the recurrences below scale complex values by real
+    # factors.
+    p = jnp.real(psi) ** 2
+    phi2 = jnp.real(phi) ** 2 - jnp.imag(phi) ** 2
+    is_psi_small = jnp.abs(psi) < _PSI_TOLERANCE_RECUR
 
+    # Upward recurrence, eq. 26, psi != 0 branch, with a safe denominator below
+    # the threshold, where its values are not used.
+    inverse_p = 1 / jnp.where(is_psi_small, 1.0, p)
+    upward = [f0, f1]
     for q in range(2, q_max + 1):
-        # Upward recurrence, eq. 26, psi != 0 branch.
-        p = q - 2
-        f_nonzero = (1 + phi**2 * f_prev2 - (p + 0.5) * f_prev1) / (psi**2)
-        # psi -> 0 limit of eq. 26:
-        # F_{q+1/2} = (phi^2 * F_{q-1/2} + 1) / (q - 1/2)
-        f_zero = (phi**2 * f_prev1 + 1.0) / (q - 0.5)
-        f_q = jnp.where(is_psi_zero_recur, f_zero, f_nonzero)
-        results.append(f_q)
-        f_prev2 = f_prev1
-        f_prev1 = f_q
+        upward.append((1 + phi2 * upward[-2] - (q - 1.5) * upward[-1]) * inverse_p)
+    series = _series_orders(p, phi2, f0_zero, f1_zero, q_max)
+    nearer = [
+        jnp.where(is_psi_small, s, u) for s, u in zip(series, upward[2:], strict=True)
+    ]
 
-    return results
+    # The imaginary parts stay those of the expansion or of the upward recurrence:
+    # zero for imaginary phi, exact for psi < 1, and exponentially small for real phi
+    # at |phi| ≥ 6·psi ≥ 6.
+    x = jnp.abs(phi2)
+    is_phi_large = (
+        (x >= max(_DOWNWARD_MIN_PHI_SQUARED, 2 * (q_max + _DOWNWARD_EXTRA_ORDERS)))
+        & (x >= _DOWNWARD_MIN_PHI_OVER_PSI_SQUARED * p)
+        & (jnp.imag(phi) <= 0)
+    )
+    safe_phi2 = jnp.where(is_phi_large, phi2, -1.0)
+    downward = _downward_orders(p, safe_phi2, q_max)
+    higher = (
+        jnp.where(is_phi_large, d + 1j * jnp.imag(n), n)
+        for d, n in zip(downward, nearer, strict=True)
+    )
+    # Without the barrier XLA fuses the orders into each of their uses in the
+    # dielectric tensor and computes them again there. The orders pass it as one
+    # array: as separate arrays, or with an order that is not used, they make
+    # jax.vmap about twice as slow.
+    orders = jnp.stack(jnp.broadcast_arrays(f0, f1, *higher))[:keep]
+    return list(jax.lax.optimization_barrier(orders))
 
 
 def shkarofsky(
@@ -92,10 +221,11 @@ def shkarofsky(
 ) -> list:
     r"""Compute Shkarofsky functions :math:`\mathcal{F}_{q+1/2}(s)` for q = 0, 1, ..., q_max.
 
-    Uses iterative upward recurrence from the two base cases (q=0, q=1),
-    requiring 3 plasma dispersion function evaluations per harmonic index,
-    regardless of q_max. Passing all harmonic indices as one array evaluates
-    them in a single vectorized call.
+    Computes the two base cases (q=0, q=1) from 3 plasma dispersion function
+    evaluations per harmonic index, regardless of q_max. The higher orders come
+    from the upward recurrence for psi ≥ 1, from their expansion in psi² for
+    psi < 1 and, for large |phi²|, from the downward recurrence. Passing all
+    harmonic indices as one array evaluates them in a single vectorized call.
 
     The function is defined as
 
