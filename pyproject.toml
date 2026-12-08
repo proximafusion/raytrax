@@ -21,7 +21,7 @@ dependencies = [
   "scipy",
   "interpax>=0.3.16",
   "diffrax>=0.7.1",
-  "optimistix",
+  "optimistix>=0.1.0",
   "beartype",
   "vmecpp",
   "safetensors",
