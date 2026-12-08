@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from raytrax.api import (
+    _N_INTERP,
     _bin_power_deposition,
     _bin_volumes,
     _deposition_stats,
@@ -996,6 +997,32 @@ def test_bin_power_deposition_power_conservation():
     total_deposited = jnp.sum(result * dvolume_drho * jnp.diff(edges))
     expected_total = 1.0 - float(jnp.exp(-optical_depth[-1]))  # 1 - exp(-3)
     np.testing.assert_allclose(total_deposited, expected_total, rtol=1e-5)
+
+
+@pytest.mark.parametrize("ulps", [0, 1, 2, 3])
+def test_bin_power_deposition_conserves_power_along_a_flux_surface(ulps):
+    """A ray that stays on a flux surface up to rounding deposits what it loses.
+
+    All of the absorption lies between two samples whose radii differ by one
+    rounding step.
+    """
+    rho_grid = jnp.linspace(0.0, 1.0, 65)
+    dvolume_drho = rho_grid
+    after = np.arange(_N_INTERP) > _N_INTERP // 2
+    radius = 33 / 64 / 64
+    rho_trajectory = radius + (ulps + after) * np.spacing(radius)
+    optical_depth = np.where(after, 3.0, 0.0)
+
+    result = _bin_power_deposition(
+        rho_grid,
+        dvolume_drho,
+        jnp.linspace(0.0, 1.0, _N_INTERP),
+        jnp.asarray(rho_trajectory),
+        jnp.asarray(optical_depth),
+    )
+
+    total_deposited = jnp.sum(result * _bin_volumes(rho_grid, dvolume_drho))
+    np.testing.assert_allclose(total_deposited, 1 - np.exp(-3.0), rtol=1e-12)
 
 
 @pytest.mark.parametrize("trim", [True, False])
