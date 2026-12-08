@@ -62,6 +62,45 @@ def test_dispersion_controller_preserves_smooth_flow_gradient(monkeypatch):
         np.testing.assert_allclose(gradient, expected_gradient, rtol=2e-6)
 
 
+def test_resonance_step_limit_retry_is_shorter(monkeypatch):
+    """A step just above the resonance limit is retried on a clearly shorter interval.
+
+    The detuning changes linearly along this step, so a retry shortened by exactly
+    the ratio would land on the limit, and at t0 much larger than the step the end
+    time t0 + dt / (1 + 1e-15) rounds back to t1.
+    """
+    slope, dt, t0 = 0.02, 1.0, 100.0
+    # Twice the cyclotron ratio goes from 0.98 to 1.02 across the second harmonic,
+    # a change of 0.04 against an allowed half width of 0.04 / (1 + 1e-15).
+    width = 4 * slope * dt / (1 + 1e-15)
+    monkeypatch.setattr(
+        solver,
+        "_hamiltonian_scale",
+        lambda y, args, cutoffs=None: solver._HamiltonianScale(
+            value=jnp.asarray(0.0),
+            frequency_scale=jnp.asarray(-1.0),
+            velocity=jnp.array([1.0, 0.0, 0.0]),
+            cyclotron_ratio=0.49 + slope * y[0],
+            resonance_width=jnp.asarray(width),
+            subcritical_region=jnp.asarray(-1, dtype=jnp.int32),
+        ),
+    )
+    controller = solver._DispersionAwareController(
+        diffrax.PIDController(rtol=1e-6, atol=1e-8), jnp.asarray(0.0), jnp.asarray(10.0)
+    )
+    args = (ray.RaySetting(frequency=jnp.asarray(140e9), mode="O"), None, 1, None)
+    y0 = jnp.zeros(8)
+    y1 = y0.at[0].set(dt).at[7].set(dt)
+    term = diffrax.ODETerm(lambda t, y, args: jnp.zeros(8))
+    _, controller_state = controller.init(term, t0, t0 + dt, y0, dt, args, None, 3)
+    keep_step, t0_next, t1_next, *_ = controller.adapt_step_size(
+        t0, t0 + dt, y0, y1, args, jnp.zeros(8), 3, controller_state
+    )
+    assert not keep_step
+    assert t0_next == t0
+    assert t1_next - t0 < 0.95 * dt
+
+
 def _mock_interpolators():
     """Create mock interpolators for testing."""
     # Magnetic field: constant 10 T in R direction (cylindrical coords → Cartesian)
