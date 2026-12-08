@@ -44,6 +44,9 @@ def _next_power_of_two(n: int) -> int:
 _MIN_BIN_VOLUME = 1e-30
 """Lower bound for the volume of a radial bin (the bin at the axis has dV/drho = 0)."""
 
+_MIN_SEGMENT_BIN_FRACTION = 1e-6
+"""Radial extent, in bin widths, below which a trajectory segment counts as tangential."""
+
 
 def _bin_volumes(
     rho_grid: jt.Float[jax.Array, " nrho"],
@@ -135,7 +138,10 @@ def _bin_power_deposition(
     rho_a = rho_fine[:-1]
     rho_b = rho_fine[1:]
     seg_len = jnp.abs(rho_b - rho_a)
-    has_len = seg_len > 0
+    # A segment's share of a bin is a difference of two bin coordinates, each rounded
+    # at about n_bins * 2**-53. Below that the difference is no longer the length of
+    # the segment, and its power would come out anywhere between zero and double.
+    has_len = seg_len > _MIN_SEGMENT_BIN_FRACTION * bin_width
 
     # Each segment spreads dP uniformly over its rho range. The bins are uniform and
     # centred on rho_grid, so in u = (rho - rho_0) / Δρ + 1/2 bin k is [k, k + 1):
@@ -163,7 +169,7 @@ def _bin_power_deposition(
         jnp.zeros(n_bins + 1).at[first + 1].add(full).at[last].add(-full)
     )[:-1]
 
-    # Zero-length (tangential) segments go to the two nearest grid points with a
+    # Tangential segments go to the two nearest grid points with a
     # hat kernel, renormalized over the points that exist, so weights stay finite.
     v = (0.5 * (rho_a + rho_b) - rho_grid[0]) / bin_width
     left = jnp.floor(v).astype(int)
