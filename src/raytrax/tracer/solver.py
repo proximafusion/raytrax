@@ -211,6 +211,22 @@ def _right_hand_side(
     )
 
 
+class _DensityCutoffs(NamedTuple):
+    """Overdense profile knots that separate subcritical O-mode regions."""
+
+    rho: jax.Array
+    prefix_count: jax.Array
+    critical_density: jax.Array
+
+    def region(self, rho, density):
+        # The density spline is monotone between knots. Two subcritical points
+        # with different counts have at least one overdense knot between them.
+        # A step across the whole overdense core can have two subcritical
+        # ends with the same count, so this check misses that crossing.
+        idx = jnp.searchsorted(self.rho, rho, side="right")
+        return jnp.where(density < self.critical_density, self.prefix_count[idx], -1)
+
+
 class _HamiltonianScale(NamedTuple):
     r"""$H$ at an ODE state with the scales the step-size control needs."""
 
@@ -228,11 +244,14 @@ class _HamiltonianScale(NamedTuple):
     """Local electron cyclotron frequency divided by the wave frequency."""
     resonance_width: jt.Float[jax.Array, ""]
     """Thermal and Doppler width in harmonic detuning, zero where absorption is off."""
+    subcritical_region: jt.Int[jax.Array, ""]
+    """Number of overdense knots at smaller rho, or -1 when the cutoff check is inactive."""
 
 
 def _hamiltonian_scale(
     y: jt.Float[jax.Array, " n "],
     args: tuple,
+    cutoffs: _DensityCutoffs | None = None,
 ) -> _HamiltonianScale:
     r"""Evaluate $H$, $\omega\,\partial H/\partial\omega$ at fixed wave vector and
     $\partial H/\partial\boldsymbol{N}$."""
@@ -270,12 +289,18 @@ def _hamiltonian_scale(
     active = (te > absorption._MIN_TEMPERATURE_KEV) & (
         aux.electron_density_1e20_per_m3 > 0
     )
+    region = (
+        cutoffs.region(aux.rho, aux.electron_density_1e20_per_m3)
+        if cutoffs is not None
+        else jnp.asarray(-1, dtype=jnp.int32)
+    )
     return _HamiltonianScale(
         value,
         frequency_scale,
         gradient_n,
         cyclotron_ratio,
         jnp.where(active, width, 0.0),
+        region,
     )
 
 
@@ -327,6 +352,7 @@ class _DispersionAwareController(diffrax.AbstractAdaptiveStepSizeController):
     pid: diffrax.PIDController
     weight: jt.Float[jax.Array, ""]
     max_step_size: jt.Float[jax.Array, ""]
+    cutoffs: _DensityCutoffs | None
     # Required by AbstractAdaptiveStepSizeController; copied from the PID controller.
     rtol: int | float | jax.Array | np.ndarray
     atol: int | float | jax.Array | np.ndarray
@@ -337,7 +363,9 @@ class _DispersionAwareController(diffrax.AbstractAdaptiveStepSizeController):
         pid: diffrax.PIDController,
         weight: jt.Float[jax.Array, ""],
         max_step_size: jt.Float[jax.Array, ""],
+        cutoffs: _DensityCutoffs | None = None,
     ):
+        self.cutoffs = cutoffs
         self.pid = pid
         self.weight = weight
         self.max_step_size = max_step_size
@@ -347,11 +375,11 @@ class _DispersionAwareController(diffrax.AbstractAdaptiveStepSizeController):
 
     def wrap(self, direction):
         return _DispersionAwareController(
-            self.pid.wrap(direction), self.weight, self.max_step_size
+            self.pid.wrap(direction), self.weight, self.max_step_size, self.cutoffs
         )
 
     def init(self, terms, t0, t1, y0, dt0, args, func, error_order):
-        scale = _hamiltonian_scale(y0, args)
+        scale = _hamiltonian_scale(y0, args, self.cutoffs)
         t1_next, pid_state = self.pid.init(
             terms,
             t0,
@@ -370,7 +398,7 @@ class _DispersionAwareController(diffrax.AbstractAdaptiveStepSizeController):
     ):
         assert y_error is not None  # Bosh3 provides an error estimate
         pid_state, scale_0 = controller_state
-        scale = _hamiltonian_scale(y1_candidate, args)
+        scale = _hamiltonian_scale(y1_candidate, args, self.cutoffs)
         frequency_error = (
             self.weight
             * jnp.abs(scale.value - scale_0.value)
@@ -397,6 +425,14 @@ class _DispersionAwareController(diffrax.AbstractAdaptiveStepSizeController):
             jnp.where(arc_ratio > 1.5, arc_ratio, 1.0),
             _resonance_step_ratio(scale_0, scale, args[0].max_harmonic),
         )
+        # H can agree at both ends of a step that skipped an entire overdense
+        # layer. Retry on a shorter interval so the O-mode cutoff is resolved.
+        missed_cutoff = (
+            (scale_0.subcritical_region >= 0)
+            & (scale.subcritical_region >= 0)
+            & (scale_0.subcritical_region != scale.subcritical_region)
+        )
+        reduction = jnp.maximum(reduction, jnp.where(missed_cutoff, 2.0, 1.0))
         too_long = reduction > 1.0
         keep_step = keep_step & ~too_long
         t0_next = jnp.where(too_long, t0, t0_next)
@@ -542,6 +578,15 @@ def _solve(
     saved at every accepted step (plus t0). After the event, diffrax leaves
     unvisited SaveAt slots as inf.
     """
+    cutoffs = None
+    if setting.mode == "O":
+        profile = interpolators.electron_density
+        critical_density = (
+            setting.frequency / quantities.electron_plasma_frequency(1.0)
+        ) ** 2
+        overdense = profile.f >= critical_density
+        counts = jnp.pad(jnp.cumsum(overdense, dtype=jnp.int32), (1, 0))
+        cutoffs = _DensityCutoffs(profile.x, counts, critical_density)
     # PI rather than diffrax's default I controller: on the non-smooth right-hand side
     # the I controller rejects far more steps and is less accurate per evaluation.
     stepsize_controller = _DispersionAwareController(
@@ -556,6 +601,7 @@ def _solve(
         ),
         jnp.asarray(tracer_settings.dispersion_error_weight),
         jnp.asarray(tracer_settings.max_step_size),
+        cutoffs,
     )
     y0 = jnp.concatenate([position, direction, jnp.array([0.0, 0.0])])
     return diffrax.diffeqsolve(
