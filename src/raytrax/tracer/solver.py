@@ -304,6 +304,10 @@ def _hamiltonian_scale(
     )
 
 
+_RESONANCE_STEP_SAFETY = 0.9
+"""Fraction of the resonance step limit that a step shortened by it is aimed at."""
+
+
 def _resonance_step_ratio(start, end, max_harmonic):
     """Limit a step near any harmonic to half a thermal width in detuning."""
     harmonics = jnp.arange(1, max_harmonic + 1)
@@ -421,9 +425,17 @@ class _DispersionAwareController(diffrax.AbstractAdaptiveStepSizeController):
         )
         arc_length = y1_candidate[7] - y0[7]
         arc_ratio = arc_length / self.max_step_size
+        # The detuning changes almost linearly over a step, so a retry shortened by
+        # exactly the resonance ratio lands on the limit, where rounding can reject
+        # it again unchanged. The safety factor puts the retry below the limit.
+        resonance_ratio = _resonance_step_ratio(scale_0, scale, args[0].max_harmonic)
         reduction = jnp.maximum(
             jnp.where(arc_ratio > 1.5, arc_ratio, 1.0),
-            _resonance_step_ratio(scale_0, scale, args[0].max_harmonic),
+            jnp.where(
+                resonance_ratio > 1.0,
+                resonance_ratio / _RESONANCE_STEP_SAFETY,
+                1.0,
+            ),
         )
         # H can agree at both ends of a step that skipped an entire overdense
         # layer. Retry on a shorter interval so the O-mode cutoff is resolved.
