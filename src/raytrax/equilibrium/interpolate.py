@@ -740,57 +740,158 @@ def _build_grid_interpolator(
     )
 
 
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class PiecewiseCubic:
+    """Piecewise cubic function of one variable, zero outside its knots.
+
+    Three cubic pieces of equal width lie between two neighbouring knots: a search
+    among the knots finds the interval, and the position in it the piece.
+    """
+
+    x: jt.Float[jax.Array, " nknots"]
+    """Knots, in increasing order."""
+
+    f: jt.Float[jax.Array, " nknots"]
+    """Values at the knots."""
+
+    coefficients: jt.Float[jax.Array, "npieces 4"]
+    """Coefficients of each piece, three per interval, for the powers 0 to 3 of the
+    distance from a point in units of the width of a piece. The first piece of an
+    interval is expanded about its left end and the third about its right end,
+    which are the knots, and the second about its left end."""
+
+    # Jitted so that a call outside jit compiles once; inside jit it is inlined.
+    @jax.jit
+    def __call__(self, x: jt.Float[jax.Array, "..."]) -> jt.Float[jax.Array, "..."]:
+        """Evaluate at `x`."""
+        interval = jnp.clip(
+            jnp.searchsorted(self.x, x, side="right") - 1, 0, self.x.size - 2
+        )
+        left = self.x[interval]
+        t = 3.0 * ((x - left) / (self.x[interval + 1] - left))
+        piece = jnp.clip(jnp.floor(t).astype(jnp.int32), 0, 2)
+        c = self.coefficients[3 * interval + piece]
+        # Distance from the point of expansion: t, t - 1 and t - 3.
+        u = t - (piece + piece // 2)
+        value = c[..., 0] + u * (c[..., 1] + u * (c[..., 2] + u * c[..., 3]))
+        return jnp.where((x < self.x[0]) | (x > self.x[-1]), 0.0, value)
+
+
 _VACUUM_RAMP_WIDTH = 0.02  # width in rho of the density ramp beyond the profile grid
-_VACUUM_RAMP_POINTS = 9  # number of knots resolving the ramp
 
 
 def build_electron_density_profile_interpolator(
     radial_profiles: RadialProfiles,
-) -> interpax.Interpolator1D:
+) -> PiecewiseCubic:
     r"""Build electron density profile interpolator.
 
     Beyond the last grid point $\rho_\mathrm{edge}$ (normally the LCFS), the
     density decreases from $n_e(\rho_\mathrm{edge})$ to zero over a thin layer of
     width $\Delta\rho = 0.02$, so that rays are refracted at the plasma–vacuum
-    interface for profiles with a finite edge density. The ramp is sampled from a
-    cubic Hermite polynomial that starts with the slope of the last profile
-    interval and ends with zero slope. The slope is clipped so that the ramp only
-    decreases. Profile and ramp are interpolated with a shape-preserving cubic
-    spline: the density has a continuous gradient and does not overshoot the data
-    between knots, so it cannot turn negative at the end of the ramp. Profiles need
-    not be monotonic; at a local maximum or minimum of the data the gradient is
-    zero at that knot.
+    interface for profiles with a finite edge density. The ramp starts with the
+    slope of the last profile interval, clipped so that it only decreases, and
+    ends with zero slope. Profile and ramp are interpolated with a shape-preserving
+    piecewise cubic: the density has continuous first and second derivatives, the
+    second of which enters the derivative of a ray with respect to its launch, and
+    does not overshoot the data between knots, so it cannot turn negative at the
+    end of the ramp. Profiles need not be monotonic; at a local maximum or minimum
+    of the data the gradient is zero at that knot.
 
     Args:
         radial_profiles: The radial profiles.
 
     Returns:
-        An interpax.Interpolator1D that maps rho to electron density.
+        A PiecewiseCubic that maps rho to electron density. Its knots are the
+        profile grid and the end of the ramp.
     """
     rho = radial_profiles.rho
     ne = radial_profiles.electron_density
-    s = jnp.linspace(0.0, 1.0, _VACUUM_RAMP_POINTS + 1)[1:]
-    rho_ramp = rho[-1] + _VACUUM_RAMP_WIDTH * s
     edge_slope = (ne[-1] - ne[-2]) / (rho[-1] - rho[-2])
-    # Slope in units of s; between -3 ne_edge and 0 the ramp decreases monotonically.
+    # Slope in units of the ramp; between -3 ne_edge and 0 the ramp decreases
+    # monotonically.
     m = jnp.clip(edge_slope * _VACUUM_RAMP_WIDTH, -3.0 * ne[-1], 0.0)
-    ne_ramp = ne[-1] * (1.0 - s**2 * (3.0 - 2.0 * s)) + m * s * (1.0 - s) ** 2
-    dne_ramp = (
-        ne[-1] * 6.0 * s * (s - 1.0) + m * (1.0 - s) * (1.0 - 3.0 * s)
-    ) / _VACUUM_RAMP_WIDTH
-
-    # Knot derivatives: shape-preserving estimates inside the profile, the exact ramp
-    # derivatives beyond it, and the ramp's initial slope at the edge, so that the
-    # spline joins profile and ramp without bending the last profile interval.
+    # Knot derivatives: shape-preserving estimates inside the profile, the ramp's
+    # initial slope at the edge, so that the spline joins profile and ramp without
+    # bending the last profile interval, and zero at the end of the ramp.
     dne = interpax.approx_df(rho, ne, "monotonic-0", 0)
     dne = dne.at[-1].set(m / _VACUUM_RAMP_WIDTH)
-    return interpax.Interpolator1D(
-        x=jnp.concatenate([rho, rho_ramp]),
-        f=jnp.concatenate([ne, ne_ramp]),
-        method="monotonic-0",
-        extrap=0.0,
-        fx=jnp.concatenate([dne, dne_ramp]),
+    x = jnp.append(rho, rho[-1] + _VACUUM_RAMP_WIDTH)
+    f = jnp.append(ne, 0.0)
+    return PiecewiseCubic(
+        x=x, f=f, coefficients=_curvature_continuous_pieces(x, f, jnp.append(dne, 0.0))
     )
+
+
+def _curvature_continuous_pieces(
+    x: jax.Array, f: jax.Array, slope: jax.Array
+) -> jax.Array:
+    """Coefficients of a piecewise cubic with continuous curvature, for PiecewiseCubic.
+
+    A knot takes as curvature the smaller of those of the two cubic Hermite pieces
+    that meet there, zero where they differ in sign; the first knot takes that of
+    its piece and the last zero. Between two knots the cubic spline with two more
+    knots, at the thirds of the interval, takes the values, slopes and curvatures
+    of both ends. An interval in which that spline is not monotonic keeps its cubic
+    Hermite piece.
+    """
+    h = jnp.diff(x)
+    width = h / 3.0
+    f0, f1 = f[:-1], f[1:]
+    d0, d1 = slope[:-1], slope[1:]
+    secant = (f1 - f0) / h
+    left = (6.0 * secant - 4.0 * d0 - 2.0 * d1) / h
+    right = (2.0 * d0 + 4.0 * d1 - 6.0 * secant) / h
+    inner = jnp.where(
+        right[:-1] * left[1:] > 0,
+        jnp.where(jnp.abs(right[:-1]) < jnp.abs(left[1:]), right[:-1], left[1:]),
+        0.0,
+    )
+    curvature = jnp.concatenate([left[:1], inner, jnp.zeros(1)])
+    c0, c1 = curvature[:-1], curvature[1:]
+    # Second derivatives a and b at the two new knots, from the increments of
+    # slope and value over the interval.
+    a_plus_b = (d1 - d0) / width - 0.5 * (c0 + c1)
+    two_a_plus_b = (f1 - f0 - d0 * h) / width**2 - 4.0 / 3.0 * c0 - c1 / 6.0
+    spline = jnp.stack([c0, two_a_plus_b - a_plus_b, 2.0 * a_plus_b - two_a_plus_b, c1])
+    hermite = jnp.stack(
+        [left, (2.0 * left + right) / 3.0, (left + 2.0 * right) / 3.0, right]
+    )
+
+    # Monotonic: the slope has the sign of the secant at the four knots and at its
+    # extremum inside each third.
+    sign = jnp.sign(secant)
+    da = d0 + 0.5 * width * (spline[0] + spline[1])
+    db = da + 0.5 * width * (spline[1] + spline[2])
+    knot_slopes = sign * jnp.stack([d0, da, db, d1])
+    knot_curvatures = sign * spline
+    rise = knot_curvatures[1:] - knot_curvatures[:-1]
+    has_minimum = (knot_curvatures[:-1] < 0) & (knot_curvatures[1:] > 0)
+    minimum = knot_slopes[:-1] - 0.5 * width * knot_curvatures[:-1] ** 2 / jnp.where(
+        has_minimum, rise, 1.0
+    )
+    tolerance = 1e-12 * (jnp.abs(secant) + jnp.abs(d0) + jnp.abs(d1))
+    monotonic = (
+        (sign != 0)
+        & jnp.all(knot_slopes >= -tolerance, axis=0)
+        & jnp.all(jnp.where(has_minimum, minimum, 0.0) >= -tolerance, axis=0)
+    )
+
+    # Curvatures at the four knots of each interval; the second derivative is linear
+    # in each piece.
+    k = jnp.where(monotonic, spline, hermite)
+    da = d0 + 0.5 * width * (k[0] + k[1])
+    fa = f0 + d0 * width + width**2 * (2.0 * k[0] + k[1]) / 6.0
+    coefficients = jnp.stack(
+        [
+            jnp.stack([f0, fa, f1]),
+            jnp.stack([d0, da, d1]) * width,
+            0.5 * jnp.stack([k[0], k[1], k[3]]) * width**2,
+            (k[1:] - k[:-1]) * width**2 / 6.0,
+        ],
+        axis=-1,
+    )
+    return jnp.swapaxes(coefficients, 0, 1).reshape(-1, 4)
 
 
 def build_electron_temperature_profile_interpolator(
@@ -821,7 +922,7 @@ def build_radial_interpolators(
     radial_profiles: RadialProfiles,
 ) -> tuple[
     GridInterpolator,
-    interpax.Interpolator1D,
+    PiecewiseCubic,
     interpax.Interpolator1D,
 ]:
     """Build radial interpolators for the given magnetic configuration and radial profiles.

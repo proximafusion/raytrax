@@ -253,7 +253,8 @@ class TracerSettings:
     """Maximum number of ODE steps. Sizes the padded output buffers
     (`max_steps + 1` entries), so changing it triggers a recompilation. If the
     budget runs out before the ray terminates, `TraceResult.incomplete` is set;
-    raise it when using a small `max_step_size` or tight tolerances."""
+    raise it when using a small `max_step_size` or tight tolerances. Under
+    `jax.grad` the reverse pass keeps the solver state of every step, 0.7 kB each."""
 
 
 @jax.tree_util.register_dataclass

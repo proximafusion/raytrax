@@ -461,28 +461,7 @@ def test_x_mode_ray_turns_at_the_fold_and_reflects_between_the_folds(
     assert end_distance < 1e-3
 
 
-# The finite differences of tau agree between angles, step sizes and code versions to
-# 1e-4, while jax.grad scatters around them by 0.02 % to 1.2 %, depending on the angle
-# and on the step sequence, with the arc-length solver of #90 as well as with the
-# Hamiltonian-time solver. Which angle passes at rtol = 2e-3 is chance: 0.02 passes
-# with #90 (0.02 %) and fails here (0.39 %), 0.0154 fails with #90 (1.1 %) and passes
-# here (0.07 %), 0.0177 fails with both (0.41 % and 0.27 %). The source of the scatter
-# is not known; it is not the grid of B and rho or the knots of the profiles, refining
-# either does not reduce it.
-_GRADIENT_SCATTER = pytest.mark.xfail(
-    strict=False,
-    reason="jax.grad of tau scatters around the finite differences by up to 1 %",
-)
-
-
-@pytest.mark.parametrize(
-    "theta",
-    [
-        pytest.param(0.02, marks=_GRADIENT_SCATTER),
-        pytest.param(0.0154, marks=_GRADIENT_SCATTER),
-        pytest.param(0.0177, marks=_GRADIENT_SCATTER),
-    ],
-)
+@pytest.mark.parametrize("theta", [0.02, 0.0154, 0.0177])
 def test_optical_depth_gradient_matches_finite_differences(
     tokamak_magnetic_configuration, theta
 ):
@@ -490,8 +469,8 @@ def test_optical_depth_gradient_matches_finite_differences(
 
     The derivative of a trajectory needs second derivatives of the interpolated B and
     rho, which a piecewise linear interpolant lacks (it gives -1.1 at theta = 0.02
-    instead of -2.1). The tolerances are tight so that the finite differences are not
-    dominated by changes of the step sequence.
+    instead of -2.1), and of the density profile. The tolerances are tight so that
+    the finite differences are not dominated by changes of the step sequence.
     """
     rho = jnp.linspace(0, 1, 40)
     profiles = RadialProfiles(
@@ -531,7 +510,52 @@ def test_optical_depth_gradient_matches_finite_differences(
     gradient = jax.jit(jax.grad(optical_depth))(theta)
     tau = jax.jit(optical_depth)
     finite_difference = (tau(theta + h) - tau(theta - h)) / (2 * h)
-    np.testing.assert_allclose(gradient, finite_difference, rtol=2e-3)
+    np.testing.assert_allclose(gradient, finite_difference, rtol=1e-3)
+
+
+def test_optical_depth_gradient_matches_finite_differences_on_w7x(
+    w7x_magnetic_configuration,
+):
+    """jax.grad of tau agrees with finite differences on W7-X.
+
+    The differentiated function returns the flag of an incomplete trace as well.
+    """
+    rho = jnp.linspace(0, 1, 200)
+    profiles = RadialProfiles(
+        rho=rho,
+        electron_density=0.3 * (1 - rho**2) + 0.2,
+        electron_temperature=3.0 * (1 - rho**2) + 0.1,
+    )
+    position = jnp.array(w7x.PortA.D1.cartesian)
+    d0 = jnp.array(w7x.w7x_aiming_angles_to_direction(-8.0, 12.0, w7x.PortA.D1.phi_deg))
+    e = jnp.array([0.0, 0.0, 1.0]) - d0[2] * d0
+    e = e / jnp.linalg.norm(e)
+    settings = TracerSettings(
+        relative_tolerance=1e-9,
+        absolute_tolerance=1e-11,
+        max_step_size=0.002,
+        max_steps=32768,
+    )
+
+    def optical_depth(theta):
+        beam = Beam(
+            position=position,
+            direction=jnp.cos(theta) * d0 + jnp.sin(theta) * e,
+            frequency=140e9,
+            mode="O",
+            power=1e6,
+        )
+        result = trace(
+            w7x_magnetic_configuration, profiles, beam, trim=False, settings=settings
+        )
+        return result.optical_depth, result.incomplete
+
+    theta, h = 0.02, 1e-3
+    gradient, incomplete = jax.jit(jax.grad(optical_depth, has_aux=True))(theta)
+    tau = jax.jit(lambda angle: optical_depth(angle)[0])
+    finite_difference = (tau(theta + h) - tau(theta - h)) / (2 * h)
+    assert not incomplete
+    np.testing.assert_allclose(gradient, finite_difference, rtol=1e-3)
 
 
 def _make_tokamak_beam_and_profiles(tokamak_magnetic_configuration):
@@ -1378,7 +1402,7 @@ def test_x1_ray_absorbs_after_crossing_parallel_light_line(w7x_magnetic_configur
     assert not result.incomplete
     assert len(bp.arc_length) < 200
     np.testing.assert_allclose(result.optical_depth, np.log(1000), atol=1e-5, rtol=0)
-    np.testing.assert_allclose(bp.arc_length[-1], 1.248, atol=0.002, rtol=0)
+    np.testing.assert_allclose(bp.arc_length[-1], 1.250, atol=0.002, rtol=0)
 
 
 def test_step_times_carry_no_derivative(tokamak_magnetic_configuration):

@@ -931,6 +931,66 @@ def test_ne_ramp_continues_the_profile_slope():
     np.testing.assert_allclose(dne(rho_ramp[-1] - 1e-9), 0.0, atol=1e-5)
 
 
+def test_ne_second_derivative_is_continuous():
+    """The second derivative of ne is continuous.
+
+    It is piecewise linear, with breaks at the knots, at the ramp ends and at the
+    thirds between them.
+    """
+    rho = jnp.linspace(0.0, 1.0, 40)
+    for electron_density in (
+        0.4 * (1 - rho**2) + 0.2,  # finite at the edge
+        2.0 * (1 - rho**2),  # zero at the edge
+        0.5 + 0.5 * rho**2 - 0.6 * rho**4,  # hollow
+    ):
+        ne_interp = build_electron_density_profile_interpolator(
+            RadialProfiles(
+                rho=rho,
+                electron_density=electron_density,
+                electron_temperature=jnp.ones_like(rho),
+            )
+        )
+        curvature = jax.vmap(jax.grad(jax.grad(lambda r, f=ne_interp: f(r))))
+        knots = jnp.append(rho, rho[-1] + interpolate._VACUUM_RAMP_WIDTH)
+        breaks = knots[:-1, None] + jnp.diff(knots)[:, None] * jnp.arange(1, 4) / 3
+        below = curvature(breaks.reshape(-1) - 1e-13)
+        above = curvature(breaks.reshape(-1) + 1e-13)
+        np.testing.assert_allclose(
+            above, below, atol=1e-9 * float(jnp.max(jnp.abs(below)))
+        )
+        assert above[-1] == 0.0
+
+
+def test_ne_is_monotonic_between_knots():
+    """Between two knots ne does not turn around, and the ramp only decreases.
+
+    The knots are uneven in one case; the edge is steeper than the ramp in the other.
+    """
+    rho_steep = jnp.linspace(0.0, 1.0, 40)
+    for rho, electron_density in (
+        (
+            jnp.array([0.0, 0.11, 0.15, 0.87, 0.98, 1.0]),
+            jnp.array([0.98, 0.96, 0.89, 0.82, 0.77, 0.67]),
+        ),
+        (rho_steep, 1.0 - rho_steep**8 + 0.01),
+    ):
+        ne_interp = jax.vmap(
+            build_electron_density_profile_interpolator(
+                RadialProfiles(
+                    rho=rho,
+                    electron_density=electron_density,
+                    electron_temperature=jnp.ones_like(rho),
+                )
+            )
+        )
+        knots = jnp.append(rho, rho[-1] + interpolate._VACUUM_RAMP_WIDTH)
+        fine = knots[:-1, None] + jnp.diff(knots)[:, None] * jnp.linspace(0.0, 1.0, 101)
+        values = ne_interp(fine.reshape(-1)).reshape(fine.shape)
+        steps = jnp.diff(values, axis=1) * jnp.sign(values[:, -1:] - values[:, :1])
+        assert jnp.all(steps >= -1e-15)
+        np.testing.assert_allclose(values[-1, -1], 0.0, atol=1e-15)
+
+
 def test_ne_interpolator_taper_is_smooth_and_zero_at_lcfs():
     """Cosine taper must smoothly drive ne to zero at rho=1 for a non-zero edge profile.
 
