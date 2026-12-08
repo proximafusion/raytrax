@@ -122,13 +122,14 @@ def _eval_rho(
 
 
 def _y_to_state(y: jt.Float[jax.Array, " n "]) -> ray.RayState:
-    """Extract RayState from the 8-component ODE state vector.
+    """Extract RayState from the 9-component ODE state vector.
 
-    State vector structure (8 components):
+    State vector structure (9 components):
     - y[0:3]: position
     - y[3:6]: refractive_index
     - y[6]:   optical_depth
     - y[7]:   arc_length
+    - y[8]:   electron density integrated along the ray, see `_cond_terminate`
     """
     return ray.RayState(
         position=y[:3],
@@ -146,7 +147,7 @@ def _right_hand_side(
     y: jt.Float[jax.Array, " n "],
     args: tuple,
 ) -> jt.Float[jax.Array, " n "]:
-    r"""Compute the right-hand side of the 8-component ray tracing ODE.
+    r"""Compute the right-hand side of the 9-component ray tracing ODE.
 
     The independent variable is the Hamiltonian time t: dr/dt = ∂H/∂N,
     dN/dt = -∂H/∂r, dτ/dt = α |∂H/∂N|, ds/dt = |∂H/∂N|. Unlike the parametrisation
@@ -157,7 +158,8 @@ def _right_hand_side(
     coordinate of the output profiles and of the `max_arc_length` stop, but it takes
     no part in the step-size control (see `_error_norm`).
 
-    Integrates (r, N, τ, s) only. B, ρ, nₑ, Tₑ are not tracked in the ODE
+    Integrates (r, N, τ, s) and the electron density along the ray, which stays zero
+    until the ray meets plasma. B, ρ, nₑ, Tₑ are not tracked in the ODE
     state — they are recomputed at output points via vectorised post-processing,
     which avoids the jacfwd(B) calls and the tight per-component tolerances that
     previously forced ~2 mm step sizes.
@@ -206,7 +208,13 @@ def _right_hand_side(
         [
             hamiltonian_gradient_n,
             -hamiltonian_gradient_r,
-            jnp.array([dtau_ds * ds_dt, ds_dt]),
+            jnp.array(
+                [
+                    dtau_ds * ds_dt,
+                    ds_dt,
+                    hamiltonian_aux.electron_density_1e20_per_m3 * ds_dt,
+                ]
+            ),
         ]
     )
 
@@ -323,11 +331,12 @@ def _resonance_step_ratio(start, end, max_harmonic):
 
 
 def _error_norm(scaled_error: jt.Float[jax.Array, " n "]) -> jt.Float[jax.Array, ""]:
-    """RMS norm of the scaled error estimate over (r, N, τ), leaving out the arc length.
+    """RMS norm of the scaled error estimate over (r, N, τ), leaving out the arc length
+    and the integrated density.
 
-    The arc length is an output, not a dynamical variable: its error does not feed
-    back into the ray, and keeping it out of the norm leaves the step sequence the
-    same as that of the state without it.
+    Neither is a dynamical variable: their errors do not feed back into the ray, and
+    keeping them out of the norm leaves the step sequence the same as that of the state
+    without them.
     """
     return optx.rms_norm(scaled_error[:7])
 
@@ -503,7 +512,7 @@ def _remaining_arc_length(t, y, args, **kwargs):
 def _cond_terminate(t, y, args, **kwargs):
     """Terminate when this falls through zero, i.e. when the first of these happens.
 
-    - the ray exits the plasma (rho > 1.05),
+    - the ray exits the plasma (rho > 1.05), once it has met some,
     - the ray is fully absorbed (exp(-tau) < 1e-3),
     - the ray leaves the computational domain (|r| > 20 m),
     - the arc length reaches TracerSettings.max_arc_length; the ray is then
@@ -515,7 +524,10 @@ def _cond_terminate(t, y, args, **kwargs):
     return jnp.minimum(
         jnp.minimum(
             jnp.minimum(
-                1.05 - _eval_rho(y[:3], args[1], args[2]),
+                # Only a ray that has met plasma can leave it. One that crosses the
+                # layer below rho = 1.05 where there is none goes on: the plasma may
+                # lie ahead, as it does behind the edge of a helical plasma column.
+                jnp.where(y[8] > 0, 1.05 - _eval_rho(y[:3], args[1], args[2]), -1.0),
                 jnp.exp(-y[6]) - 1e-3,
             ),
             jnp.minimum(
@@ -558,7 +570,7 @@ _ARC_LENGTH_TOLERANCE = 1e-6
 # placement. Bisection on the step's bracket always converges; Newton started at the
 # end of the step can diverge when rho is not monotonic along a long vacuum step.
 _event = diffrax.Event(
-    # The combined margin is negative before a vacuum launch enters rho < 1.05.
+    # The combined margin is negative before a vacuum launch meets plasma.
     # Check the arc limit independently there. If both cross within one step,
     # Diffrax selects the first event: the combined margin reaches the earlier stop.
     cond_fn=(_cond_terminate, _remaining_arc_length),
@@ -620,7 +632,7 @@ def _solve(
         jnp.asarray(tracer_settings.max_step_size),
         cutoffs,
     )
-    y0 = jnp.concatenate([position, direction, jnp.array([0.0, 0.0])])
+    y0 = jnp.concatenate([position, direction, jnp.zeros(3)])
     return diffrax.diffeqsolve(
         terms=_term,
         solver=_solver,
@@ -704,7 +716,8 @@ def trace_jitted(
     """
     sol = _solve(position, direction, setting, interpolators, nfp, tracer_settings)
     ts = cast(jax.Array, sol.ts)
-    ys = cast(jax.Array, sol.ys)
+    # Without the integrated density, which only serves the exit condition.
+    ys = cast(jax.Array, sol.ys)[:, :8]
     diag = _compute_beam_diagnostics(ys, interpolators, nfp)
     n_valid = jnp.sum(jnp.isfinite(ts)).astype(jnp.int32)
     # Complete only if the ray left the plasma, was absorbed or left the domain. The

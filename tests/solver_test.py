@@ -211,7 +211,7 @@ def test_termination_margin_is_finite_where_the_field_vanishes():
         ),
     )
     setting = ray.RaySetting(frequency=jnp.array(238e9), mode="O")
-    y = jnp.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    y = jnp.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.1])
 
     margin = solver._cond_terminate(0.0, y, (setting, no_field, 5, TracerSettings()))
 
@@ -239,6 +239,19 @@ def test_ray_tracing():
 
     assert n_valid.item() > 0
     assert result.ode_state.shape[1] == 8
+
+
+def test_exit_margin_applies_once_the_ray_has_met_plasma():
+    """A ray that has met no plasma cannot leave it: its margin is negative."""
+    setting = ray.RaySetting(frequency=jnp.array(238e9), mode="O")
+    args = (setting, _mock_interpolators(), 5, TracerSettings())
+    y = jnp.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    assert solver._cond_terminate(0.0, y, args) < 0
+    # The mock has rho = 0.5 everywhere.
+    np.testing.assert_allclose(
+        solver._cond_terminate(0.0, y.at[8].set(0.1), args), 1.05 - 0.5
+    )
 
 
 def test_quantities_computed_during_solve():
