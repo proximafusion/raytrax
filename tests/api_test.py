@@ -827,6 +827,55 @@ def test_ray_leaving_the_plasma_stops_at_the_exit_condition(w7x_wout):
     )
 
 
+def test_ray_leaving_the_plasma_beyond_the_field_grid_stops_at_the_exit_condition():
+    """A ray whose last step ends outside the field grid still stops at rho = 1.05.
+
+    The grid of this tokamak ends 0.1 mm beyond rho = 1.05 in the midplane, so the
+    step that crosses rho = 1.05 ends where the field is zero.
+    """
+    major_radius, edge = 3.0, 1.0501
+    r_grid = jnp.linspace(major_radius - edge, major_radius + edge, 60)
+    z_grid = jnp.linspace(-edge, edge, 60)
+    r_2d, z_2d = jnp.meshgrid(r_grid, z_grid, indexing="ij")
+    zeros = jnp.zeros_like(r_2d)
+    rho_1d = jnp.linspace(0, 1, 200)
+    configuration = MagneticConfiguration(
+        rphiz=jnp.stack(
+            jnp.meshgrid(r_grid, jnp.array([0.0]), z_grid, indexing="ij"), axis=-1
+        ),
+        magnetic_field=jnp.stack([zeros, 2.5 * major_radius / r_2d, zeros], axis=-1)[
+            :, jnp.newaxis
+        ],
+        rho=jnp.hypot(r_2d - major_radius, z_2d)[:, jnp.newaxis],
+        nfp=1,
+        is_stellarator_symmetric=False,
+        rho_1d=rho_1d,
+        dvolume_drho=4.0 * jnp.pi**2 * major_radius * rho_1d,
+        is_axisymmetric=True,
+    )
+    beam = Beam(
+        position=jnp.array([4.2, 0.0, 0.0]),
+        direction=jnp.array([-1.0, 0.0, 0.0]),
+        frequency=140e9,
+        mode="O",
+        power=1e6,
+    )
+    rho = np.linspace(0, 1, 45)
+    profiles = RadialProfiles(
+        rho=rho,
+        electron_density=0.3 * (1 - rho**2),
+        electron_temperature=3.0 * (1 - rho**2),
+    )
+
+    result = trace(configuration, profiles, beam)
+
+    assert not bool(result.incomplete)
+    np.testing.assert_allclose(
+        result.beam_profile.normalized_effective_radius[-1], 1.05, rtol=1e-6
+    )
+    np.testing.assert_allclose(result.beam_profile.arc_length[-1], 2.25, atol=1e-3)
+
+
 def test_tracer_settings_max_arc_length_limits_trajectory(
     tokamak_magnetic_configuration,
 ):

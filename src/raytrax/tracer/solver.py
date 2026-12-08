@@ -485,9 +485,14 @@ def _cond_resonance(y, interpolators, nfp, tracer_settings):
     """1 - (N_perp / TracerSettings.max_refractive_index_perp)² of the ODE state y."""
     magnetic_field = _eval_magnetic_field(y[:3], interpolators, nfp)
     n = y[3:6]
-    n_perp_squared = jnp.dot(n, n) - jnp.dot(n, magnetic_field) ** 2 / jnp.dot(
-        magnetic_field, magnetic_field
+    # Outside the grid the field is zero and N has no parallel part. Dividing by
+    # |B|² there would make the margin NaN, which a ray leaving the plasma into such
+    # a point never crosses, so it would run on to the arc-length limit.
+    field_squared = jnp.dot(magnetic_field, magnetic_field)
+    n_par_squared = jnp.dot(n, magnetic_field) ** 2 / jnp.where(
+        field_squared > 0, field_squared, 1.0
     )
+    n_perp_squared = jnp.dot(n, n) - n_par_squared
     return 1.0 - n_perp_squared / tracer_settings.max_refractive_index_perp**2
 
 

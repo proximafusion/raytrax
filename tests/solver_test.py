@@ -8,6 +8,7 @@ import numpy as np
 
 from raytrax.tracer import ray, solver
 from raytrax.tracer.buffers import Interpolators
+from raytrax.types import TracerSettings
 
 jax.config.update("jax_enable_x64", True)
 
@@ -195,6 +196,27 @@ def test_frequency_scale_is_the_derivative_of_h_at_fixed_wave_vector():
     )
     scale = solver._hamiltonian_scale(y, (setting, plasma, 5, None))
     np.testing.assert_allclose(scale.frequency_scale, expected, rtol=1e-7)
+
+
+def test_termination_margin_is_finite_where_the_field_vanishes():
+    """Outside the field grid B is zero; the margin there is that of the plasma edge."""
+    no_field = dataclasses.replace(
+        _mock_interpolators(),
+        magnetic_field=interpax.Interpolator3D(
+            x=jnp.array([0.0, 10.0]),
+            y=jnp.array([0.0, 1.0]),
+            z=jnp.array([0.0, 1.0]),
+            f=jnp.zeros((2, 2, 2, 3)),
+            method="linear",
+        ),
+    )
+    setting = ray.RaySetting(frequency=jnp.array(238e9), mode="O")
+    y = jnp.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+
+    margin = solver._cond_terminate(0.0, y, (setting, no_field, 5, TracerSettings()))
+
+    # The mock has rho = 0.5 everywhere.
+    np.testing.assert_allclose(margin, 1.05 - 0.5)
 
 
 def test_ray_tracing():
