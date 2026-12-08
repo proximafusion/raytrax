@@ -7,39 +7,163 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-# Number of terms in the ascending power series for J_v(z).
-# 30 terms give ~1e-14 relative accuracy for |z| up to 10.
-_JV_SERIES_NTERMS = 30
+# Minimum argument where the Chebyshev-fitted Hankel modulus/phase polynomials
+# for J_0 and J_1 are valid. On z >= 8 (y = (8/z)^2 in [0, 1]), degree-9
+# polynomials for P_0, Q_0, P_1, Q_1 reach ~1.3e-15 absolute error, and upward
+# recurrence to order n is stable for z >= max(8, n). Below that threshold the
+# ascending power series has <= 1.7e-14 error (and < 1e-15 for z <= 2).
+_JV_ASYMP_MIN_Z = 8.0
+
+# Degree-9 Chebyshev interpolants of the Hankel amplitude/phase factors
+#   P_v(y) = sqrt(pi*z/2) * ( J_v(z) cos(chi_v) + Y_v(z) sin(chi_v))
+#   Q_v(y) = z * sqrt(pi*z/2) * (-J_v(z) sin(chi_v) + Y_v(z) cos(chi_v))
+# with chi_v = z - (v/2 + 1/4)*pi, in descending powers of y = (8/z)^2 on [0, 1].
+_JV_ASYMP_P0 = np.array(
+    [
+        -6.50463668697237744e-10,
+        4.35216736556326370e-09,
+        -1.47141475470026202e-08,
+        3.77361699649197888e-08,
+        -1.00092270578739980e-07,
+        3.61479802183765017e-07,
+        -2.18384047833527707e-06,
+        2.73808778797089452e-05,
+        -1.09863281232839400e-03,
+        9.99999999999999223e-01,
+    ]
+)
+_JV_ASYMP_Q0 = np.array(
+    [
+        4.13269724562221440e-09,
+        -2.72069106245019844e-08,
+        8.90096100871540678e-08,
+        -2.12740162396944987e-07,
+        4.93512049554964868e-07,
+        -1.44827320036293451e-06,
+        6.59007126801265994e-06,
+        -5.54462575502782208e-05,
+        1.14440918272674290e-03,
+        -1.25000000000287770e-01,
+    ]
+)
+_JV_ASYMP_P1 = np.array(
+    [
+        7.25316244075020434e-10,
+        -4.79291667773351491e-09,
+        1.60841707609775910e-08,
+        -4.12794554616112160e-08,
+        1.10770461661223231e-07,
+        -4.09723366976062773e-07,
+        2.58091167620268242e-06,
+        -3.52039870705073019e-05,
+        1.83105468732476496e-03,
+        1.00000000000000022e00,
+    ]
+)
+_JV_ASYMP_Q1 = np.array(
+    [
+        -7.54968744176706498e-09,
+        4.45549413103223542e-08,
+        -1.27858037524609069e-07,
+        2.67356472835076277e-07,
+        -5.66494687312093625e-07,
+        1.62967882509415872e-06,
+        -7.60672966811045987e-06,
+        6.77680423058038447e-05,
+        -1.60217288075486012e-03,
+        3.75000000000795419e-01,
+    ]
+)
 
 
-def _jv_series(v, z):
-    """Bessel J_v(z) via ascending power series for non-negative integer order.
-
-    J_v(z) = (z/2)^v sum_{k=0}^{N} (-1)^k / (k! * (k+v)!) * (z/2)^(2k)
-
-    Pure JAX implementation — no callbacks, fully differentiable, vmap-friendly.
-    Handles both scalar and array z inputs via broadcasting.
-    """
-    half_z = z / 2.0
-    return half_z**v * jv_series_q(v, half_z * half_z)
+def _jv_switch_z(order: int) -> float:
+    """Switchover z between ascending power series and asymptotic expansion."""
+    return max(_JV_ASYMP_MIN_Z, float(order))
 
 
-def jv_series_q(order: int, q):
-    """S with J_order(z) = (z/2)^order S(z^2/4), an entire function of q = z^2/4."""
+def _jv_series_poly(order: int, q, z_switch: float):
+    """Ascending power series for S_order(q) = J_order(z) / (z/2)^order with q = z^2/4."""
+    nterms = max(24, math.ceil(2.0 * z_switch + 8))
     coefficients = [
         (-1) ** k / (math.factorial(k) * math.factorial(k + order))
-        for k in range(_JV_SERIES_NTERMS)
+        for k in range(nterms)
     ]
     return jnp.polyval(jnp.asarray(coefficients[::-1]), q)
+
+
+def _jv_asymp(order: int, z):
+    """J_order(z) for z >= max(8, order) via Chebyshev-fitted Hankel factors and upward recurrence."""
+    inv_z = 1.0 / z
+    y = (_JV_ASYMP_MIN_Z * inv_z) ** 2
+    scale = jnp.sqrt(2.0 / (jnp.pi * z))
+    chi0 = z - 0.25 * jnp.pi
+    c0 = jnp.cos(chi0)
+    s0 = jnp.sin(chi0)
+    j0 = scale * (
+        jnp.polyval(jnp.asarray(_JV_ASYMP_P0), y) * c0
+        - inv_z * jnp.polyval(jnp.asarray(_JV_ASYMP_Q0), y) * s0
+    )
+    if order == 0:
+        return j0
+    j1 = scale * (
+        jnp.polyval(jnp.asarray(_JV_ASYMP_P1), y) * s0
+        + inv_z * jnp.polyval(jnp.asarray(_JV_ASYMP_Q1), y) * c0
+    )
+    if order == 1:
+        return j1
+    # Upward recurrence is stable for z >= order.
+    j_prev, j_curr = j0, j1
+    for k in range(1, order):
+        j_next = (2.0 * k * inv_z) * j_curr - j_prev
+        j_prev, j_curr = j_curr, j_next
+    return j_curr
+
+
+def _jv_nonneg(order: int, z):
+    """Bessel J_order(z) for non-negative integer order and z >= 0."""
+    z_switch = _jv_switch_z(order)
+    use_series = z <= z_switch
+    half_z = jnp.where(use_series, z, 0.0) / 2.0
+    small = half_z**order * _jv_series_poly(order, half_z * half_z, z_switch)
+    large = _jv_asymp(order, jnp.where(use_series, z_switch, z))
+    return jnp.where(use_series, small, large)
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(0,))
+def jv_series_q(order: int, q):
+    """S with J_order(z) = (z/2)^order S(z^2/4), an entire function of q = z^2/4.
+
+    Uses the ascending power series for |z| <= max(8, order), keeping q = 0
+    smooth and singularity-free, and switches to a degree-9 Chebyshev Hankel
+    approximation with upward recurrence at larger q so the polynomial does not
+    blow up at large Larmor arguments.
+    """
+    q = jnp.asarray(q)
+    z_switch = _jv_switch_z(order)
+    q_switch = (z_switch / 2.0) ** 2
+    use_series = q <= q_switch
+    safe_q_small = jnp.where(use_series, q, 0.0)
+    safe_q_large = jnp.where(use_series, q_switch, q)
+    half_z = jnp.sqrt(safe_q_large)
+    inv_half_z = 1.0 / half_z
+    large = _jv_asymp(order, 2.0 * half_z) * (inv_half_z**order)
+    return jnp.where(use_series, _jv_series_poly(order, safe_q_small, z_switch), large)
+
+
+@jv_series_q.defjvp
+def _jv_series_q_jvp(order, primals, tangents):
+    """Custom JVP rule: d/dq S_order(q) = -S_{order+1}(q)."""
+    (q,) = primals
+    (dq,) = tangents
+    return jv_series_q(order, q), -jv_series_q(order + 1, q) * dq
 
 
 @partial(jax.custom_jvp, nondiff_argnums=(0,))
 def jv_jax(v, z):
     """Compute the Bessel function of the first kind of integer order.
 
-    Uses a pure JAX ascending power series — no scipy callbacks, so this is
-    fully compatible with ``jax.vmap`` and ``jax.jit`` without sequential
-    callback overhead.
+    Pure JAX implementation compatible with ``jax.vmap``, ``jax.jit``, and
+    automatic differentiation across all real arguments.
 
     Args:
         v: integer order of the Bessel function
@@ -49,7 +173,7 @@ def jv_jax(v, z):
     abs_v = abs(v)
     # For negative z: J_n(-z) = (-1)^n J_n(z) for integer n
     abs_z = jnp.abs(z)
-    result = _jv_series(abs_v, abs_z)
+    result = _jv_nonneg(abs_v, abs_z)
     # Apply sign for negative z: (-1)^abs_v
     result = jnp.where(z < 0, (-1.0) ** abs_v * result, result)
     # Apply sign for negative order: (-1)^abs_v
