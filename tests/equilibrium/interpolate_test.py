@@ -1,7 +1,9 @@
 import jax
 import jax.numpy as jnp
+import matplotlib.path
 import numpy as np
 import optimistix as optx
+from scipy.ndimage import maximum_filter
 from scipy.optimize import least_squares
 
 from raytrax.equilibrium import interpolate
@@ -189,6 +191,89 @@ def test_unconverged_nodes_keep_best_iterate(torus_wout, monkeypatch):
     rho_exact = np.hypot(r - 2.0, z) / 0.5
     inside = rho_exact < 1.2 - 1e-9
     np.testing.assert_allclose(rho[inside], rho_exact[inside], rtol=0, atol=1e-12)
+
+
+def test_nodes_read_in_the_plasma_have_a_field(torus_wout):
+    """Nodes up to two away from the plasma carry the field of its boundary.
+
+    The interpolation at a point of the plasma reads them. On this coarse grid some lie
+    beyond rho = 1.2, where the import finds no flux coordinates.
+    """
+    grid = np.asarray(
+        cylindrical_grid_for_equilibrium(
+            equilibrium=torus_wout, n_rho=10, n_theta=8, n_phi=6, n_r=15, n_z=17
+        )
+    )
+    r, z = grid[..., 0], grid[..., 2]
+    rho_exact = np.hypot(r - 2.0, z) / 0.5
+    read = maximum_filter(rho_exact <= 1.0, size=(5, 1, 5))
+    assert np.any(read & (rho_exact > 1.2))
+    b_phi_exact = 0.7 * np.where(rho_exact <= 1, r, 2.0 + (r - 2.0) / rho_exact)
+    np.testing.assert_allclose(grid[..., 5][read], b_phi_exact[read], rtol=2e-3)
+
+
+def test_field_at_the_plasma_edge_is_that_of_the_last_closed_surface_w7x(w7x_wout):
+    """The field in the edge layer does not dip towards nodes beyond rho = 1.2.
+
+    Between two planes the interpolation also reads the planes on either side, where
+    the cross-section has moved on and the same (R, Z) can lie far outside the plasma.
+    """
+    configuration = MagneticConfiguration.from_vmec_wout(w7x_wout)
+    field = _make_B_callable(
+        build_magnetic_field_interpolator(configuration), w7x_wout.nfp
+    )
+    rho_theta_phi = jnp.stack(
+        jnp.meshgrid(
+            jnp.array([1.0, 1.01, 1.02]),
+            jnp.linspace(0, 2 * jnp.pi, 90, endpoint=False),
+            jnp.linspace(0, jnp.pi / w7x_wout.nfp, 40),
+            indexing="ij",
+        ),
+        axis=-1,
+    )
+    r, phi, z = (
+        evaluate_rphiz_on_toroidal_grid(w7x_wout, rho_theta_phi).reshape(-1, 3).T
+    )
+    strength = jnp.linalg.norm(
+        jax.vmap(field)(jnp.stack([r * jnp.cos(phi), r * jnp.sin(phi), z], axis=-1)),
+        axis=-1,
+    )
+    # Beyond rho = 1 the field is held at its value on the last closed surface.
+    on_surface = jnp.linalg.norm(
+        evaluate_magnetic_field_on_toroidal_grid(w7x_wout, rho_theta_phi), axis=-1
+    )
+    np.testing.assert_allclose(strength, on_surface.reshape(-1), rtol=5e-3)
+
+
+def test_nodes_inside_a_pointed_cross_section_are_solved(pointed_wout):
+    """Every node inside the last closed surface gets its own flux coordinates.
+
+    Next to a tip of this cross-section the coarse sample nearest to a node lies on a
+    neighbouring part of the boundary or beyond it.
+    """
+    grid = np.asarray(
+        cylindrical_grid_for_equilibrium(
+            equilibrium=pointed_wout, n_rho=40, n_theta=45, n_phi=5, n_r=48, n_z=52
+        )
+    )
+    theta = np.linspace(0, 2 * np.pi, 2000)
+    boundary = np.column_stack(
+        [
+            3.0 + np.cos(theta) + 0.14 * np.cos(6 * theta),
+            np.sin(theta) - 0.14 * np.sin(6 * theta),
+        ]
+    )
+    inside = (
+        matplotlib.path.Path(boundary)
+        .contains_points(grid[:, 0, :, 0:3:2].reshape(-1, 2))
+        .reshape(grid.shape[0], 1, grid.shape[2])
+    )
+    inside = np.broadcast_to(inside, grid.shape[:3])
+    assert np.all(grid[..., 3][inside] < 1.001)
+    # B^phi is uniform: B_phi = 0.8 R where the flux coordinates are those of the node.
+    np.testing.assert_allclose(
+        grid[..., 5][inside], 0.8 * grid[..., 0][inside], rtol=1e-6
+    )
 
 
 def test_cylindrical_grid_nodes_match_vmec_w7x(w7x_wout):
