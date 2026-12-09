@@ -933,6 +933,35 @@ def test_arc_length_limit_before_plasma_entry(
     assert any("max_arc_length" in str(w.message) for w in emitted)
 
 
+def test_ray_crossing_the_edge_layer_goes_on_to_the_plasma(
+    tokamak_magnetic_configuration,
+):
+    """A ray is not stopped where it leaves the edge layer without having met plasma.
+
+    It passes over the near cross-section of the torus at rho = 1.03 and descends into
+    the cross-section on the far side, where the second harmonic absorbs it.
+    """
+    rho = jnp.linspace(0.0, 1.0, 101)
+    profiles = RadialProfiles(rho, 0.3 * (1 - rho**2), 3.0 * (1 - rho**2))
+    slope = 1 / 30
+    beam = Beam(
+        position=jnp.array([4.4, 0.0, 1.03 + 1.4 * slope]),
+        direction=jnp.array([-1.0, 0.0, -slope]),
+        frequency=140e9,
+        mode="X",
+        power=1e6,
+    )
+
+    result = trace(tokamak_magnetic_configuration, profiles, beam)
+
+    radius = np.asarray(result.beam_profile.normalized_effective_radius)
+    x = np.asarray(result.beam_profile.position)[:, 0]
+    assert x[-1] < 0
+    assert 1.02 < radius[x > 0].min() < 1.05
+    assert not result.incomplete
+    assert result.absorbed_power_fraction > 0.9
+
+
 def test_deposition_stats():
     """Mean and std are weighted by the deposited power and normalised by its sum."""
     rho = jnp.linspace(0.0, 1.0, 11)
