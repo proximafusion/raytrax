@@ -74,6 +74,33 @@ def torus_wout():
 
 
 @pytest.fixture
+def pointed_wout():
+    """Fixture for a Wout-like object with a seven-pointed cross-section.
+
+    (R - 3) + i Z = zeta + 0.14 conj(zeta)^6 with zeta = rho exp(i theta): the tips
+    of the boundary are close to cusps, which they become at 0.14 * 6 = 1.
+    """
+    n_surfaces = 33
+    rho = np.sqrt(np.linspace(0, 1, n_surfaces))
+    rmnc = np.stack([np.full(n_surfaces, 3.0), rho, 0.14 * rho**6])
+    zmns = np.stack([np.zeros(n_surfaces), rho, -0.14 * rho**6])
+    return TestWout(
+        rmnc=jnp.array(rmnc),
+        zmns=jnp.array(zmns),
+        xm=jnp.array([0, 1, 6]),
+        xn=jnp.array([0, 0, 0]),
+        gmnc=jnp.full((1, n_surfaces), 1.5),
+        gmns=jnp.zeros((1, n_surfaces)),
+        bsupumnc=jnp.zeros((1, n_surfaces)),
+        bsupvmnc=jnp.full((1, n_surfaces), 0.8),
+        xm_nyq=jnp.array([0]),
+        xn_nyq=jnp.array([0]),
+        ns=n_surfaces,
+        nfp=1,
+    )
+
+
+@pytest.fixture
 def w7x_wout():
     """Fixture for the W7-X equilibrium."""
     return get_w7x_equilibrium()

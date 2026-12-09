@@ -23,12 +23,17 @@ import numpy as np
 import optimistix as optx
 from beartype import beartype as typechecker
 from scipy.interpolate import griddata
+from scipy.ndimage import maximum_filter
 
 from raytrax.equilibrium.protocol import WoutLike
 from raytrax.types import RadialProfiles, SafetensorsMixin
 
 from .fourier import dvolume_drho as compute_dvolume_drho
-from .fourier import evaluate_rphiz_on_toroidal_grid, extrapolate_coefficients
+from .fourier import (
+    evaluate_magnetic_field_on_toroidal_grid,
+    evaluate_rphiz_on_toroidal_grid,
+    extrapolate_coefficients,
+)
 
 
 @dataclass
@@ -245,6 +250,23 @@ _N_SEED_RHO = 10
 _N_SEED_THETA = 10
 """Coarse (rho, theta) grid per plane whose nearest point seeds each node's Newton solve."""
 
+_N_RETRY_RHO = 24
+_N_RETRY_THETA = 256
+"""Dense (rho, theta) grid per plane inside the last closed surface whose nearest point
+seeds the second solve of a node that the first one left unsolved."""
+
+_N_BOUNDARY_THETA = 1024
+"""Points per plane on the last closed surface, the nearest of which lends its field to
+a node next to the plasma that has none."""
+
+_NODE_TOLERANCE = 1e-9
+"""Distance between a node and the image of its flux coordinates, relative to the
+extent of the grid, up to which the node counts as solved."""
+
+_BOUNDARY_TOLERANCE = 0.01
+"""Excess of rho over 1 that a node inside the polygon of the last closed surface may
+have: the polygon cuts the concave parts of the surface short."""
+
 # Best-so-far: a node that does not converge keeps its smallest-residual iterate.
 _NEWTON: optx.AbstractRootFinder = optx.BestSoFarRootFinder(
     optx.Newton(rtol=1e-12, atol=1e-12)
@@ -378,13 +400,159 @@ def cylindrical_grid_for_equilibrium(
             jnp.moveaxis(seed_rphiz[1:], 2, 0).reshape(n_phi, -1, 3),
         ),
     )
-    values = np.full((n_phi, n_r * n_z, 4), np.nan)
+    values = np.full((n_phi, n_r * n_z, 5), np.nan)
     planes = np.arange(n_phi)[:, None]
     values[planes, selected] = np.where(
         np.take_along_axis(solve, selected, axis=1)[..., None], solved, np.nan
     )
-    values_rphiz = np.moveaxis(values.reshape(n_phi, n_r, n_z, 4), 0, 1)
+    values = _complete_plasma_nodes(
+        equilibrium,
+        geometry,
+        field,
+        rho_max,
+        phis,
+        nodes,
+        values,
+        shape=(n_r, n_z),
+        extent=float(max(r_grid[-1] - r_grid[0], z_grid[-1] - z_grid[0])),
+    )
+    values_rphiz = np.moveaxis(values[..., :4].reshape(n_phi, n_r, n_z, 4), 0, 1)
     return jnp.concatenate([rphiz_cylindrical, jnp.asarray(values_rphiz)], axis=-1)
+
+
+def _complete_plasma_nodes(
+    equilibrium: WoutLike,
+    geometry: "_ThetaHarmonics",
+    field: "_ThetaHarmonics",
+    rho_max: float,
+    phis: jax.Array,
+    nodes: np.ndarray,
+    values: np.ndarray,
+    shape: tuple[int, int],
+    extent: float,
+) -> np.ndarray:
+    """Give every node that the interpolation reads in the plasma a value.
+
+    Where the boundary is strongly shaped, the coarse sample nearest to a node can lie
+    on another part of it. Newton then runs beyond rho_max, stops short of the node or
+    ends on a second solution of the extrapolated geometry, and a node inside the
+    plasma reads as vacuum. Nodes inside the last closed surface that have no solution
+    are solved again from the nearest of a dense set of samples inside it.
+
+    A point of the plasma also reads the nodes up to two away from its cell, in the
+    neighbouring planes as well. Those without a solution up to rho_max, which the
+    extrapolated geometry leaves next to the plasma where it is compressed or folds,
+    would enter with B = 0. They take the field of the nearest point of the last
+    closed surface, as every node beyond rho = 1 takes that of a point on it. Their
+    rho stays undefined and reads as vacuum.
+    """
+    n_phi = len(phis)
+    tolerance = _NODE_TOLERANCE * extent
+
+    def surface(rho: np.ndarray, n_theta: int, planes: jax.Array) -> jax.Array:
+        return jnp.stack(
+            jnp.meshgrid(
+                jnp.asarray(rho),
+                jnp.linspace(0, 2 * jnp.pi, n_theta),
+                planes,
+                indexing="ij",
+            ),
+            axis=-1,
+        )
+
+    boundary = np.asarray(
+        evaluate_rphiz_on_toroidal_grid(
+            equilibrium, surface(np.ones(1), _N_RETRY_THETA, phis)
+        )[0]
+    )
+    inside = np.stack(
+        [
+            matplotlib.path.Path(boundary[:, p, ::2]).contains_points(nodes[p, :, ::2])
+            for p in range(n_phi)
+        ]
+    )
+    unsolved = inside & ~(
+        (values[..., 4] <= tolerance) & (values[..., 0] <= 1 + _BOUNDARY_TOLERANCE)
+    )
+    rows = np.flatnonzero(unsolved.any(axis=1))
+    if rows.size:
+        # As in the first solve, each plane is padded with other nodes to one count.
+        chosen = np.argsort(~unsolved[rows], axis=1, kind="stable")
+        chosen = chosen[:, : unsolved[rows].sum(axis=1).max()]
+        seeds = surface(
+            np.linspace(0, 1, _N_RETRY_RHO + 1)[1:], _N_RETRY_THETA, phis[rows]
+        )
+        again = np.asarray(
+            _solve_planes(
+                geometry,
+                field,
+                rho_max,
+                _NEWTON,
+                (
+                    phis[rows],
+                    jnp.asarray(np.take_along_axis(nodes[rows], chosen[..., None], 1)),
+                    jnp.moveaxis(seeds, 2, 0).reshape(rows.size, -1, 3),
+                    jnp.moveaxis(
+                        evaluate_rphiz_on_toroidal_grid(equilibrium, seeds), 2, 0
+                    ).reshape(rows.size, -1, 3),
+                ),
+            )
+        )
+        accepted = (
+            np.take_along_axis(unsolved[rows], chosen, axis=1)
+            & (again[..., 4] <= tolerance)
+            & (again[..., 0] <= 1 + _BOUNDARY_TOLERANCE)
+        )
+        values[rows[:, None], chosen] = np.where(
+            accepted[..., None], again, values[rows[:, None], chosen]
+        )
+
+    plasma = values[..., 0] <= 1 + _VACUUM_RAMP_WIDTH
+    stencil = _stencil_nodes(plasma.reshape(n_phi, *shape))
+    # The planes next to the first and the last are read mirrored as well, so a
+    # node of theirs and its mirror image have to be filled alike.
+    stencil[[1, -2]] |= stencil[[1, -2], :, ::-1]
+    lacking = stencil.reshape(n_phi, -1) & np.isnan(values[..., 1])
+    rows = np.flatnonzero(lacking.any(axis=1))
+    if rows.size:
+        edge = surface(np.ones(1), _N_BOUNDARY_THETA, phis[rows])
+        edge_rz = np.asarray(evaluate_rphiz_on_toroidal_grid(equilibrium, edge)[0])
+        edge_field = np.asarray(
+            evaluate_magnetic_field_on_toroidal_grid(equilibrium, edge)[0]
+        )
+        for k, p in enumerate(rows):
+            index = np.flatnonzero(lacking[p])
+            nearest = np.linalg.norm(
+                nodes[p, index, None, ::2] - edge_rz[None, :, k, ::2], axis=-1
+            ).argmin(axis=1)
+            b_x, b_y, b_z = edge_field[nearest, k].T
+            cos, sin = np.cos(float(phis[p])), np.sin(float(phis[p]))
+            values[p, index, 1:4] = np.stack(
+                [b_x * cos + b_y * sin, b_y * cos - b_x * sin, b_z], axis=-1
+            )
+        # The first and the last plane are their own mirror images. A node there can
+        # have two nearest points that mirror each other, as on the midplane inside
+        # the indentation of a bean, and takes the mean of their fields.
+        for plane in (0, n_phi - 1):
+            mirrored = lacking[plane].reshape(shape)
+            mirrored = mirrored & mirrored[:, ::-1]
+            filled = values[plane, :, 1:4].reshape(*shape, 3)
+            mean = (filled + filled[:, ::-1] * np.array([-1.0, 1.0, 1.0])) / 2
+            values[plane, mirrored.ravel(), 1:4] = mean[mirrored]
+    return values
+
+
+def _stencil_nodes(plasma: np.ndarray) -> np.ndarray:
+    """Nodes that the interpolation reads in a cell with a corner in `plasma`.
+
+    These are the nodes within two of it along each axis of the (phi, R, Z) array.
+    Beyond the first and the last plane the stencil reads the mirrored plane, with Z
+    reversed.
+    """
+    extended = np.concatenate(
+        [plasma[2:0:-1, :, ::-1], plasma, plasma[-2:-4:-1, :, ::-1]]
+    )
+    return maximum_filter(extended, size=5, mode="constant")[2:-2]
 
 
 @partial(
@@ -438,7 +606,8 @@ def _plane_values(
     root_finder: optx.AbstractRootFinder,
     plane: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
 ) -> jax.Array:
-    """(rho, B_R, B_phi, B_Z) at the nodes of one phi plane; NaN beyond rho_max."""
+    """(rho, B_R, B_phi, B_Z), NaN beyond rho_max, and the distance between node and
+    solution, at the nodes of one phi plane."""
     phi, nodes, sample_rho_theta_phi, sample_rphiz = plane
     distance = jnp.linalg.norm(
         nodes[:, None, ::2] - sample_rphiz[None, :, ::2], axis=-1
@@ -491,9 +660,12 @@ def _node_values(
             b_theta * series_theta[1].imag + b_phi * series[3].imag,
         ]
     )
+    distance = jnp.linalg.norm(_rz_residual(solution.value, (rz_harmonics, rz)))
     # An unconverged node keeps its best iterate: NaN would read downstream as
     # vacuum (rho = 1.1, B = 0), a hole in the plasma.
-    return jnp.where(rho <= rho_max, jnp.append(rho, b_cylindrical), jnp.nan)
+    return jnp.append(
+        jnp.where(rho <= rho_max, jnp.append(rho, b_cylindrical), jnp.nan), distance
+    )
 
 
 def _rz_residual(
