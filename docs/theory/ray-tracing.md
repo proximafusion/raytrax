@@ -32,7 +32,7 @@ The gradients $\partial \mathcal H/\partial \boldsymbol{r}$ and $\partial \mathc
 
 ## Plasma Boundary
 
-If the electron density does not vanish at the plasma boundary, the ray has to be refracted at the plasma–vacuum interface. Raytrax extends the profile with a ramp to zero over $\Delta\rho = 0.02$. A shape-preserving piecewise cubic interpolant joins profile and ramp with continuous first and second derivatives; the second enters the derivative of a ray with respect to its launch.
+If the electron density does not vanish at the plasma boundary, the ray has to be refracted at the plasma–vacuum interface. Raytrax extends the profile with a ramp to zero over $\Delta\rho = 0.02$. A shape-preserving piecewise cubic interpolant joins profile and ramp with a continuous first derivative. Its second derivative, which enters the derivative of a ray with respect to its launch, is continuous except at the ends of an interval in which a cubic spline with continuous curvature would not be monotonic; such an interval keeps its cubic Hermite piece.
 
 A Runge-Kutta step can skip this thin ramp and miss the refraction. The controller therefore also measures the change of the conserved Hamiltonian over each step, converted to the relative frequency mismatch it amounts to,
 

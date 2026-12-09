@@ -932,7 +932,7 @@ def test_ne_ramp_continues_the_profile_slope():
 
 
 def test_ne_second_derivative_is_continuous():
-    """The second derivative of ne is continuous.
+    """The second derivative of ne is continuous for smooth profiles.
 
     It is piecewise linear, with breaks at the knots, at the ramp ends and at the
     thirds between them.

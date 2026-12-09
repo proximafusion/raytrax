@@ -792,11 +792,13 @@ def build_electron_density_profile_interpolator(
     interface for profiles with a finite edge density. The ramp starts with the
     slope of the last profile interval, clipped so that it only decreases, and
     ends with zero slope. Profile and ramp are interpolated with a shape-preserving
-    piecewise cubic: the density has continuous first and second derivatives, the
-    second of which enters the derivative of a ray with respect to its launch, and
-    does not overshoot the data between knots, so it cannot turn negative at the
-    end of the ramp. Profiles need not be monotonic; at a local maximum or minimum
-    of the data the gradient is zero at that knot.
+    piecewise cubic: the density has a continuous first derivative and does not
+    overshoot the data between knots, so it cannot turn negative at the end of the
+    ramp. Its second derivative, which enters the derivative of a ray with respect
+    to its launch, is continuous except at the ends of an interval in which the
+    cubic spline with continuous curvature would not be monotonic; such an interval
+    keeps its cubic Hermite piece. Profiles need not be monotonic; at a local
+    maximum or minimum of the data the gradient is zero at that knot.
 
     Args:
         radial_profiles: The radial profiles.
@@ -826,7 +828,7 @@ def build_electron_density_profile_interpolator(
 def _curvature_continuous_pieces(
     x: jax.Array, f: jax.Array, slope: jax.Array
 ) -> jax.Array:
-    """Coefficients of a piecewise cubic with continuous curvature, for PiecewiseCubic.
+    """Coefficients of a shape-preserving piecewise cubic, for PiecewiseCubic.
 
     A knot takes as curvature the smaller of those of the two cubic Hermite pieces
     that meet there, zero where they differ in sign; the first knot takes that of
