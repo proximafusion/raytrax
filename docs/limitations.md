@@ -8,7 +8,7 @@ The following is a list of current limitations of Raytrax.
 
 ## Input formats
 
-- To load MHD equilibria, only [VMEC++](https://proximafusion.github.io/vmecpp/) is supported so far. Note that VMEC++ is interoperable with SIMSOPT and can read legacy VMEC output files as well.
+- MHD equilibria are loaded from [VMEC++](https://proximafusion.github.io/vmecpp/) and, for tokamaks, from the IMAS `equilibrium` data of an [OMAS](https://gafusion.github.io/omas/) data structure. Note that VMEC++ is interoperable with SIMSOPT and can read legacy VMEC output files as well.
 
 ## Beam representation
 
