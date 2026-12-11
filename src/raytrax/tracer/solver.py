@@ -646,6 +646,11 @@ def _solve(
         event=_event,
         max_steps=tracer_settings.max_steps,
         throw=False,
+        # One checkpoint per step: the reverse pass linearises every step at the
+        # state of the forward pass and recomputes none.
+        adjoint=diffrax.RecursiveCheckpointAdjoint(
+            checkpoints=tracer_settings.max_steps
+        ),
     )
 
 

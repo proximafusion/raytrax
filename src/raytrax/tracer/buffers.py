@@ -7,7 +7,7 @@ import interpax
 import jax
 import jaxtyping as jt
 
-from raytrax.equilibrium.interpolate import GridInterpolator
+from raytrax.equilibrium.interpolate import GridInterpolator, PiecewiseCubic
 
 
 @jax.tree_util.register_dataclass
@@ -25,7 +25,7 @@ class Interpolators:
     rho: GridInterpolator
     """Interpolator for rho. 3D (R, phi, Z) for stellarators, 2D (R, Z) for tokamaks."""
 
-    electron_density: interpax.Interpolator1D
+    electron_density: PiecewiseCubic | interpax.Interpolator1D
     """Interpolator for ne(rho)."""
 
     electron_temperature: interpax.Interpolator1D
