@@ -203,9 +203,17 @@ def cold_power_flux_vector_stix(
     # S² - D² = R L, so the flux has its finite limit at the fundamental.
     if mode == "O":
         yy = scale * (1 - n2) - X
-        ex = -coupling * yy
-        ey = -coupling * xy
-        ez = (1 - n_par**2) * yy - X * (1 - n2 - X)
+        zz = 1 - X - n_perp**2
+        # On the dispersion surface each nonzero column of the adjugate points
+        # along E. The z column vanishes at field alignment. Choose the x or z
+        # column with the larger diagonal cofactor.
+        cofactor_xx = zz * yy
+        cofactor_zz = (1 - n_par**2) * yy - X * (1 - n2 - X)
+        use_x = jnp.abs(cofactor_xx) > jnp.abs(cofactor_zz)
+        factor = jnp.where(use_x, zz, -coupling)
+        ex = factor * yy
+        ey = factor * xy
+        ez = jnp.where(use_x, -coupling * yy, cofactor_zz)
     elif mode == "X":
         zz = 1 - X - n_perp**2
         ex = zz * xy
