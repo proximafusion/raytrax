@@ -513,6 +513,57 @@ def test_optical_depth_gradient_matches_finite_differences(
     np.testing.assert_allclose(gradient, finite_difference, rtol=1e-3)
 
 
+def test_optical_depth_gradient_at_absorbing_edge(tokamak_magnetic_configuration):
+    """The fundamental resonance lies at the high-field edge of the profile."""
+    rho = jnp.linspace(0, 1, 40)
+    profiles = RadialProfiles(
+        rho=rho,
+        electron_density=0.4 * (1 - rho**2) + 0.2,
+        electron_temperature=3.0 * (1 - rho**2) + 0.1,
+    )
+    settings = TracerSettings(
+        relative_tolerance=1e-9,
+        absolute_tolerance=1e-11,
+        max_step_size=0.002,
+        max_steps=8192,
+    )
+
+    def optical_depth(radius, theta):
+        beam = Beam(
+            position=jnp.array([radius, 0.0, 0.0]),
+            direction=jnp.array([jnp.cos(theta), 0.0, jnp.sin(theta)]),
+            frequency=104.93e9,
+            mode="O",
+            power=1e6,
+        )
+        result = trace(
+            tokamak_magnetic_configuration,
+            profiles,
+            beam,
+            trim=False,
+            settings=settings,
+        )
+        return result.optical_depth, result.incomplete
+
+    evaluate = jax.jit(jax.value_and_grad(optical_depth, argnums=(0, 1), has_aux=True))
+    # Translating a radial launch in vacuum leaves the path through the plasma
+    # fixed, whether the ray meets the resonance on entry or on exit.
+    for radius, angle in ((1.7, 0.0), (4.3, jnp.pi)):
+        (tau, incomplete), (dr, _) = evaluate(radius, angle)
+        assert not incomplete
+        assert tau > 0.04
+        assert abs(dr) < 0.5
+
+    # A tilt moves the entry point. Use a difference large enough to resolve
+    # the change in tau above the integration error at the discontinuity.
+    theta, h = 0.08, 0.002
+    (_, incomplete), (_, gradient) = evaluate(1.7, theta)
+    (plus, plus_incomplete), _ = evaluate(1.7, theta + h)
+    (minus, minus_incomplete), _ = evaluate(1.7, theta - h)
+    assert not (incomplete or plus_incomplete or minus_incomplete)
+    np.testing.assert_allclose(gradient, (plus - minus) / (2 * h), rtol=0.05)
+
+
 def test_optical_depth_gradient_matches_finite_differences_on_w7x(
     w7x_magnetic_configuration,
 ):
