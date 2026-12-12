@@ -1,6 +1,7 @@
 """JIT-compiled ray tracing ODE solver: integrates position, refractive index, optical depth and arc length via diffrax."""
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import NamedTuple, cast
 
 import diffrax
@@ -10,6 +11,7 @@ import jaxtyping as jt
 import numpy as np
 import optimistix as optx
 
+from raytrax.equilibrium.interpolate import GridInterpolator
 from raytrax.physics import absorption, hamiltonian, quantities
 from raytrax.tracer import ray
 from raytrax.tracer.buffers import Interpolators, TraceBuffers
@@ -679,10 +681,48 @@ def _compute_beam_diagnostics(
     optical_depths = ys[:, 6]
     arc_lengths = ys[:, 7]
 
-    B_all = jax.vmap(lambda pos: _eval_magnetic_field(pos, interpolators, nfp))(
-        positions
-    )
-    rho_all = jax.vmap(lambda pos: _eval_rho(pos, interpolators, nfp))(positions)
+    def sample(pos):
+        return (
+            _eval_magnetic_field(pos, interpolators, nfp),
+            _eval_rho(pos, interpolators, nfp),
+        )
+
+    if isinstance(interpolators.magnetic_field, GridInterpolator) and isinstance(
+        interpolators.rho, GridInterpolator
+    ):
+        interpolators = replace(
+            interpolators,
+            magnetic_field=replace(interpolators.magnetic_field, batch=True),
+            rho=replace(interpolators.rho, batch=True),
+        )
+        # Bound the working set of the two cubic stencils when tracing many
+        # rays together. A single ray can also skip entire blocks of padding.
+        n = positions.shape[0]
+        size = min(n, 256)
+        blocks = jnp.pad(
+            positions, ((0, -n % size), (0, 0)), constant_values=jnp.inf
+        ).reshape(-1, size, 3)
+
+        # In the last partial block, evaluating at inf gives non-finite cubic
+        # weights even for a zero cotangent. A finite point outside the grid
+        # returns the same vacuum values with a well-defined pullback.
+        outside = jnp.array([interpolators.magnetic_field.upper[0] + 1.0, 0.0, 0.0])
+
+        def evaluate(block):
+            padding = jnp.isposinf(block[:, 0])
+
+            def active():
+                return jax.vmap(sample)(jnp.where(padding[:, None], outside, block))
+
+            def padded():
+                return jnp.zeros((size, 3)), jnp.full(size, interpolators.rho.fill)
+
+            return jax.lax.cond(padding[0], padded, active)
+
+        B, rho = jax.lax.map(evaluate, blocks)
+        B_all, rho_all = B.reshape(-1, 3)[:n], rho.reshape(-1)[:n]
+    else:
+        B_all, rho_all = jax.vmap(sample)(positions)
     ne_all = jax.vmap(interpolators.electron_density)(rho_all)
     te_all = jax.vmap(interpolators.electron_temperature)(rho_all)
 

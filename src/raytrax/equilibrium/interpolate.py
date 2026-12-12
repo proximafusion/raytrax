@@ -104,7 +104,10 @@ class MagneticConfiguration(SafetensorsMixin):
     """
 
     magnetic_field: jt.Float[jax.Array, "npoints 3"]
-    r"""The magnetic field $(B_R, B_\phi, B_Z)$ in cylindrical components at each grid point."""
+    r"""The magnetic field $(B_R, B_\phi, B_Z)$ in cylindrical components at each grid point.
+
+    VMEC imports use zero at missing nodes. The corresponding `rho` values are NaN.
+    """
 
     rho: jt.Float[jax.Array, " npoints"]
     """The normalized effective minor radius at each point on the interpolation grid."""
@@ -162,7 +165,11 @@ class MagneticConfiguration(SafetensorsMixin):
         )
         rphiz = interpolated_array[..., :3]
         rho = interpolated_array[..., 3]
-        magnetic_field = interpolated_array[..., 4:] * magnetic_field_scale
+        # Use the field interpolator's vacuum fill before scaling. Otherwise
+        # even a zero cotangent at an unused node contributes 0 * NaN to
+        # the derivative with respect to the field scale.
+        field = interpolated_array[..., 4:]
+        magnetic_field = jnp.where(jnp.isnan(field), 0.0, field) * magnetic_field_scale
 
         # Compute volume derivative on 1D radial grid
         rho_1d = jnp.linspace(0, 1, grid.cylindrical.n_rho_profile)
@@ -766,6 +773,9 @@ class GridInterpolator:
     $Z$ grid must be symmetric about $Z = 0$.
     """
 
+    batch: bool = dataclass_field(default=False, metadata={"static": True})
+    """Whether the query points are mapped together with `vmap`."""
+
     def _nodes(self, block: jax.Array) -> jax.Array:
         block = jnp.nan_to_num(block, nan=self.fill)
         return block * block if self.square else block
@@ -797,18 +807,21 @@ class GridInterpolator:
         for weight in weights:
             value = jnp.tensordot(weight, value, axes=(0, 0))
         if self.stellarator_mirror:
-            # Only the first and last phi cell need the mirrored plane. Reading it
-            # in every cell would make tracing about a third slower.
-            value = value + jax.lax.cond(
-                shift[1] != 0,
-                self._mirror_plane,
-                lambda *_: jnp.zeros(components),
-                start,
-                shift[1],
-                w[:, 1],
-                weights[0],
-                weights[2],
-            )
+            args = (start, shift[1], w[:, 1], weights[0], weights[2])
+            if self.batch:
+                # vmap of cond selects on the branch inputs, broadcasting the
+                # entire grid over the points in the reverse pass. Select on
+                # the interpolated values instead.
+                extra = jnp.where(shift[1] != 0, self._mirror_plane(*args), 0.0)
+            else:
+                # A single solver stage only needs the plane in the end cells.
+                extra = jax.lax.cond(
+                    shift[1] != 0,
+                    self._mirror_plane,
+                    lambda *_: jnp.zeros(components),
+                    *args,
+                )
+            value = value + extra
         if self.square:
             value = jnp.sqrt(jnp.maximum(value, 1e-12))
         inside = jnp.all((t >= 0) & (t <= n - 1))
