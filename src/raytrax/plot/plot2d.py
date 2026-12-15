@@ -194,11 +194,12 @@ def plot_beamtrace_rz(
     if ax is None:
         _, ax = plt.subplots()
 
-    Z = np.array(beam_trace.position[:, 2])
-    x = np.array(beam_trace.position[:, 0])
-    y = np.array(beam_trace.position[:, 1])
+    valid = np.asarray(beam_trace.valid)
+    Z = np.array(beam_trace.position[:, 2])[valid]
+    x = np.array(beam_trace.position[:, 0])[valid]
+    y = np.array(beam_trace.position[:, 1])[valid]
     R = np.sqrt(x**2 + y**2)
-    p = np.array(beam_trace.linear_power_density) / 1e6  # MW/m
+    p = np.array(beam_trace.linear_power_density)[valid] / 1e6  # MW/m
 
     # Build per-segment colour values (midpoint average of adjacent points)
     points = np.stack([R, Z], axis=1).reshape(-1, 1, 2)

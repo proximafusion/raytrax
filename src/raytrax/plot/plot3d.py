@@ -125,8 +125,9 @@ def plot_beam_profile_3d(
         A PyVista plotter object. Call .show() to display.
     """
     # Get beam data
-    position = np.array(beam_profile.position)
-    power_density = np.array(beam_profile.linear_power_density)
+    valid = np.asarray(beam_profile.valid)
+    position = np.array(beam_profile.position)[valid]
+    power_density = np.array(beam_profile.linear_power_density)[valid]
 
     # Create spline through beam points
     spline = pv.Spline(position, n_spline_points)
@@ -134,7 +135,7 @@ def plot_beam_profile_3d(
     # Interpolate power density onto spline points
     from scipy.interpolate import interp1d
 
-    arc_length = np.array(beam_profile.arc_length)
+    arc_length = np.array(beam_profile.arc_length)[valid]
     power_interp = interp1d(
         arc_length,
         power_density,

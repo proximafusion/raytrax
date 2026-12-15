@@ -37,5 +37,5 @@ Test files use the `*_test.py` naming convention. Fixtures for magnetic configur
 ### Key Patterns
 - **Source layout**: `src/raytrax/` is the package root, with subpackages `tracer/` (ODE solver, ray/buffer types), `physics/` (Hamiltonian, absorption, dielectric tensor, etc.), `equilibrium/` (VMEC Fourier evaluation, cylindrical interpolation, `WoutLike` protocol), `math/` (Bessel, Faddeeva, Shkarofsky), `plot/`, `examples/`.
 - **64-bit precision required**: JAX must have `jax_enable_x64 = True` before import.
-- **Differentiability**: `trace(..., trim=False)` keeps fixed-size padded arrays for use with `jax.grad`/`jax.jacfwd`. The `trim=True` default slices to valid entries but breaks AD.
+- **Differentiability**: `trace` returns fixed-size arrays padded with NaN after the end of the ray (`BeamProfile.valid` marks the ray), so it works under `jax.jit`, `jax.vmap` and `jax.grad`. `TraceResult.trimmed()` slices off the padding on the host and emits the warnings; it is not differentiable.
 - **Stellarator symmetry**: The solver maps toroidal angles to the fundamental domain `[0, π/nfp]` and applies symmetry transforms for B-field evaluation.

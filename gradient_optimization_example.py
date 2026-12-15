@@ -1,6 +1,6 @@
 """Gradient-based ECRH beam steering using jax.grad through the ray tracer.
 
-``trace(..., trim=False)`` returns a TraceResult whose BeamProfile contains the
+``trace`` returns a TraceResult whose BeamProfile contains the
 full padded tensor output of the ODE solve, differentiable w.r.t. beam.position
 and beam.direction. Any scalar loss defined from those tensors can be
 differentiated with jax.grad.
@@ -62,11 +62,12 @@ profiles = RadialProfiles(
 
 # ─── 3. Loss functions defined on BeamProfile ──────────────────────────────────
 #
-# trace(..., trim=False) returns a TraceResult whose beam_profile contains padded
-# arrays (TracerSettings.max_steps + 1 slots: t0 + one per ODE step). All fields
-# are differentiable w.r.t. beam.position and beam.direction. Padded entries have
-# linear_power_density=0, so jnp.max and weighted jnp.sum are correct without
-# any explicit trimming.
+# trace returns a TraceResult whose beam_profile contains padded arrays
+# (TracerSettings.max_steps + 1 slots: t0 + one per ODE step). All fields are
+# differentiable w.r.t. beam.position and beam.direction. Padded entries are NaN
+# (linear_power_density: 0); beam_profile.valid marks the entries of the ray.
+# Replace the padding before computing with it, so that neither the value nor
+# its gradient picks up a NaN.
 #
 # Note: each call rebuilds interpolator Python objects (negligible for small
 # grids; for W7-X-scale grids build them once and call trace_jitted directly).
@@ -84,16 +85,8 @@ def make_beam(position, direction):
 
 def absorbed_fraction(position: jax.Array, direction: jax.Array) -> jax.Array:
     """Total absorbed power fraction 1 − exp(−τ)."""
-    result = trace(eq_interp, profiles, make_beam(position, direction), trim=False)
-    # diffrax fills unused buffer slots with inf; ignore them when taking the max.
-    tau_final = jnp.max(
-        jnp.where(
-            jnp.isfinite(result.beam_profile.optical_depth),
-            result.beam_profile.optical_depth,
-            0.0,
-        )
-    )
-    return 1.0 - jnp.exp(-tau_final)
+    result = trace(eq_interp, profiles, make_beam(position, direction))
+    return result.absorbed_power_fraction
 
 
 def deposition_centroid(
@@ -103,11 +96,10 @@ def deposition_centroid(
 
     Maximizing this steers the deposition toward the desired flux surface.
     """
-    result = trace(eq_interp, profiles, make_beam(position, direction), trim=False)
-    w = jnp.exp(
-        -(((result.beam_profile.normalized_effective_radius - target_rho) / 0.1) ** 2)
-    )
-    return jnp.sum(result.beam_profile.linear_power_density * w)
+    profile = trace(eq_interp, profiles, make_beam(position, direction)).beam_profile
+    rho = jnp.where(profile.valid, profile.normalized_effective_radius, 0.0)
+    w = jnp.exp(-(((rho - target_rho) / 0.1) ** 2))
+    return jnp.sum(profile.linear_power_density * w)
 
 
 # ─── 4. Forward pass ──────────────────────────────────────────────────────────

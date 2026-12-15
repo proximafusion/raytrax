@@ -673,8 +673,13 @@ def _compute_beam_diagnostics(
     """Evaluate plasma quantities along the trajectory and derive absorption/power.
 
     The absorption coefficient of a segment is Δτ/Δs between consecutive saved
-    steps. Entries in the inf padding after the end of the ray stay non-finite.
+    steps. Entries in the inf padding after the end of the ray are NaN.
     """
+    # Evaluate the padding at the launch point and set it to NaN afterwards: the
+    # derivative of an interpolator at an inf position is NaN, and the zero
+    # cotangent of a masked entry times NaN would carry it into the ODE adjoint.
+    valid = jnp.isfinite(ys[:, 7])
+    ys = jnp.where(valid[:, None], ys, ys[0])
     positions = ys[:, :3]
     optical_depths = ys[:, 6]
     arc_lengths = ys[:, 7]
@@ -692,13 +697,16 @@ def _compute_beam_diagnostics(
     alpha_all = jnp.concatenate([alpha_interior[:1], alpha_interior])
     P_all = alpha_all * jnp.exp(-optical_depths)
 
+    def pad(x: jax.Array) -> jax.Array:
+        return jnp.where(valid.reshape(valid.shape + (1,) * (x.ndim - 1)), x, jnp.nan)
+
     return _BeamDiagnostics(
-        magnetic_field=B_all,
-        rho=rho_all,
-        electron_density=ne_all,
-        electron_temperature=te_all,
-        absorption_coefficient=alpha_all,
-        linear_power_density=P_all,
+        magnetic_field=pad(B_all),
+        rho=pad(rho_all),
+        electron_density=pad(ne_all),
+        electron_temperature=pad(te_all),
+        absorption_coefficient=pad(alpha_all),
+        linear_power_density=pad(P_all),
     )
 
 
@@ -716,8 +724,8 @@ def trace_jitted(
     Returns ``(TraceBuffers, n_valid)`` where ``n_valid`` is the number of
     valid (finite) arc-length entries.  TraceBuffers arrays have shape
     ``(tracer_settings.max_steps + 1,)``; entries after the event are left as
-    ``inf`` by diffrax (unvisited SaveAt slots).  The caller trims to the first
-    ``n_valid`` entries.
+    ``inf`` by diffrax (unvisited SaveAt slots), and the quantities derived from
+    them are non-finite.
     """
     sol = _solve(position, direction, setting, interpolators, nfp, tracer_settings)
     ts = cast(jax.Array, sol.ts)
@@ -761,6 +769,7 @@ def trace_jitted(
             ran_out_of_steps=jnp.asarray(
                 sol.result == diffrax.RESULTS.max_steps_reached
             ),
+            reached_max_arc_length=jnp.asarray(reached_max_arc_length),
         ),
         n_valid,
     )

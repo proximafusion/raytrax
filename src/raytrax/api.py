@@ -1,7 +1,5 @@
 """Main functions to interact with Raytrax."""
 
-import warnings
-
 import interpax
 import jax
 import jax.numpy as jnp
@@ -16,7 +14,7 @@ from .equilibrium.interpolate import (
 )
 from .tracer.buffers import Interpolators, TraceBuffers
 from .tracer.ray import RaySetting
-from .tracer.solver import _ARC_LENGTH_TOLERANCE, _hamiltonian_scale, trace_jitted
+from .tracer.solver import _hamiltonian_scale, trace_jitted
 from .types import (
     Beam,
     BeamProfile,
@@ -27,18 +25,6 @@ from .types import (
 )
 
 _N_INTERP = 2000  # dense arc-length samples used for smooth radial binning
-
-
-def _next_power_of_two(n: int) -> int:
-    """Return the smallest power of two >= n (minimum 4).
-
-    Used to bucket the valid trajectory length to a small set of fixed sizes,
-    limiting XLA recompilation count to O(log(max_steps)) ≈ 12 while keeping
-    the number of spline knots close to the actual trajectory length.
-    diffrax fills arc_length[n:] with inf, so arc_length[:bucket] has exactly
-    the right inf-padding structure that _bin_power_deposition already handles.
-    """
-    return max(4, 1 << max(0, (n - 1).bit_length()))
 
 
 _MIN_BIN_VOLUME = 1e-30
@@ -267,153 +253,58 @@ def trace(
     magnetic_configuration: MagneticConfiguration,
     radial_profiles: RadialProfiles,
     beam: Beam,
-    trim: bool = True,
     settings: TracerSettings = TracerSettings(),
 ) -> TraceResult:
     """Trace a single beam through the plasma.
+
+    The arrays in `TraceResult.beam_profile` have the fixed length
+    `settings.max_steps + 1`, padded after the end of the ray (see `BeamProfile`),
+    so that `trace` works under `jax.jit`, `jax.vmap` and `jax.grad`. Call
+    `TraceResult.trimmed` on the result to remove the padding and to get warnings
+    about incomplete traces.
 
     Args:
         magnetic_configuration: Magnetic configuration with gridded data
         radial_profiles: Radial profiles of plasma parameters
         beam: Beam initial conditions
-        trim: If `True` (default), trim the output to the valid trajectory length.
-            Set this to `False` when using automatic differentiation.
-            Note: this parameter may be removed in a future release.
         settings: ODE solver settings (tolerances, step sizes, step budget,
             termination thresholds). Defaults to :class:`TracerSettings` with
             sensible values.
 
     Returns:
         TraceResult with beam profile and radial deposition profile.
-
-    Warns:
-        RuntimeWarning: If `trim=True` and the solve stopped before the ray left the
-            plasma or was absorbed, or the beam does not start in vacuum. With
-            `trim=False` only `TraceResult.incomplete` and
-            `TraceResult.launched_on_hamiltonian` are set, so the call stays
-            traceable under `jax.jit` and `jax.grad`.
     """
     result, n_valid, launch_hamiltonian = _run_trace(
         magnetic_configuration, radial_profiles, beam, settings
     )
-    launched_on_hamiltonian = (
-        jnp.abs(launch_hamiltonian) <= _LAUNCH_HAMILTONIAN_TOLERANCE
-    )
+    valid = jnp.arange(result.arc_length.shape[0]) < n_valid
 
-    if not trim:
-        # n_valid unused: trim=False returns the full padded buffer.
-        beam_profile = BeamProfile(
-            position=result.ode_state[:, :3],
-            arc_length=result.arc_length,
-            refractive_index=result.ode_state[:, 3:6],
-            optical_depth=result.ode_state[:, 6],
-            absorption_coefficient=result.absorption_coefficient,
-            electron_density=result.electron_density,
-            electron_temperature=result.electron_temperature,
-            magnetic_field=result.magnetic_field,
-            normalized_effective_radius=result.normalized_effective_radius,
-            linear_power_density=result.linear_power_density * beam.power,
-        )
-        # Padded optical_depth entries are inf (diffrax fills unused slots with inf).
-        # _bin_power_deposition sanitizes inf before computing dP.
-        od = result.ode_state[:, 6]
-        tau_final = jnp.max(jnp.where(jnp.isfinite(od), od, 0.0))
-        absorbed_fraction = -jnp.expm1(-tau_final)
-        power_binned = _bin_power_deposition(
-            magnetic_configuration.rho_1d,
-            magnetic_configuration.dvolume_drho,
-            result.arc_length,
-            result.normalized_effective_radius,
-            od,
-        )
-        rho_mean, rho_std = _deposition_stats(
-            power_binned,
-            magnetic_configuration.rho_1d,
-            magnetic_configuration.dvolume_drho,
-        )
-        return TraceResult(
-            beam_profile=beam_profile,
-            radial_profile=RadialProfile(
-                rho=magnetic_configuration.rho_1d,
-                volumetric_power_density=power_binned * beam.power,
-            ),
-            absorbed_power=absorbed_fraction * beam.power,
-            absorbed_power_fraction=absorbed_fraction,
-            optical_depth=tau_final,
-            deposition_rho_mean=rho_mean,
-            deposition_rho_std=rho_std,
-            incomplete=result.incomplete,
-            stopped_at_resonance=result.stopped_at_resonance,
-            launched_on_hamiltonian=launched_on_hamiltonian,
-        )
-
-    # Trim to valid (finite) arc-length entries; diffrax leaves unvisited
-    # SaveAt slots as inf after an early-exit event.
-    n = int(n_valid.item())
-
-    # Slice on the host: eager JAX slicing to a new length n compiles a program per
-    # op and length, so every new trajectory length would recompile.
-    result = jax.device_get(result)
-    if not bool(launched_on_hamiltonian):
-        warnings.warn(
-            "The beam does not start in vacuum: the ray-tracing Hamiltonian at "
-            f"Beam.position is {float(launch_hamiltonian):.3g} instead of zero. Only "
-            "a launch from vacuum is supported; this ray is traced off the dispersion "
-            "surface.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-    if bool(result.incomplete):
-        s_end = float(result.arc_length[n - 1])
-        if bool(result.stopped_at_resonance):
-            cause = (
-                "stopped the ray at a resonance of the cold dispersion relation "
-                "(upper-hybrid layer, TracerSettings.max_refractive_index_perp="
-                f"{settings.max_refractive_index_perp:g})"
-            )
-        elif bool(result.ran_out_of_steps):
-            cause = f"ran out of steps (TracerSettings.max_steps={settings.max_steps})"
-        elif s_end >= settings.max_arc_length - _ARC_LENGTH_TOLERANCE:
-            cause = (
-                f"reached TracerSettings.max_arc_length={settings.max_arc_length:g} m"
-            )
-        else:
-            cause = "failed (e.g. a non-finite state)"
-        warnings.warn(
-            f"The ODE solver {cause} at arc length {s_end:.3g} m, before the ray left "
-            "the plasma or was absorbed, so the absorbed power may be underestimated.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
+    def pad(x: jax.Array, fill: float = jnp.nan) -> jax.Array:
+        return jnp.where(valid.reshape(valid.shape + (1,) * (x.ndim - 1)), x, fill)
 
     beam_profile = BeamProfile(
-        position=jnp.asarray(result.ode_state[:n, :3]),
-        arc_length=jnp.asarray(result.arc_length[:n]),
-        refractive_index=jnp.asarray(result.ode_state[:n, 3:6]),
-        optical_depth=jnp.asarray(result.ode_state[:n, 6]),
-        absorption_coefficient=jnp.asarray(result.absorption_coefficient[:n]),
-        electron_density=jnp.asarray(result.electron_density[:n]),
-        electron_temperature=jnp.asarray(result.electron_temperature[:n]),
-        magnetic_field=jnp.asarray(result.magnetic_field[:n]),
-        normalized_effective_radius=jnp.asarray(result.normalized_effective_radius[:n]),
-        linear_power_density=jnp.asarray(
-            result.linear_power_density[:n] * float(beam.power)
-        ),
+        position=pad(result.ode_state[:, :3]),
+        arc_length=pad(result.arc_length),
+        refractive_index=pad(result.ode_state[:, 3:6]),
+        optical_depth=pad(result.ode_state[:, 6]),
+        absorption_coefficient=pad(result.absorption_coefficient),
+        electron_density=pad(result.electron_density),
+        electron_temperature=pad(result.electron_temperature),
+        magnetic_field=pad(result.magnetic_field),
+        normalized_effective_radius=pad(result.normalized_effective_radius),
+        linear_power_density=pad(result.linear_power_density, 0.0) * beam.power,
+        valid=valid,
     )
-
-    # Clamp: _next_power_of_two(n) can exceed the buffer length (e.g. 4097→8192
-    # for the default max_steps=4096).
-    n_bucket = min(_next_power_of_two(n), result.arc_length.shape[0])
+    od = result.ode_state[:, 6]
+    tau_final = jnp.max(jnp.where(valid, od, 0.0))
+    absorbed_fraction = -jnp.expm1(-tau_final)
     power_binned = _bin_power_deposition(
         magnetic_configuration.rho_1d,
         magnetic_configuration.dvolume_drho,
-        result.arc_length[:n_bucket],
-        result.normalized_effective_radius[:n_bucket],
-        result.ode_state[:n_bucket, 6],
+        result.arc_length,
+        result.normalized_effective_radius,
+        od,
     )
-
-    tau_final = jnp.asarray(result.ode_state[n - 1, 6])
-    absorbed_fraction = -jnp.expm1(-tau_final)
     rho_mean, rho_std = _deposition_stats(
         power_binned,
         magnetic_configuration.rho_1d,
@@ -430,7 +321,10 @@ def trace(
         optical_depth=tau_final,
         deposition_rho_mean=rho_mean,
         deposition_rho_std=rho_std,
-        incomplete=jnp.asarray(result.incomplete),
-        stopped_at_resonance=jnp.asarray(result.stopped_at_resonance),
-        launched_on_hamiltonian=launched_on_hamiltonian,
+        incomplete=result.incomplete,
+        stopped_at_resonance=result.stopped_at_resonance,
+        launched_on_hamiltonian=jnp.abs(launch_hamiltonian)
+        <= _LAUNCH_HAMILTONIAN_TOLERANCE,
+        ran_out_of_steps=result.ran_out_of_steps,
+        reached_max_arc_length=result.reached_max_arc_length,
     )

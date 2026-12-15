@@ -116,7 +116,7 @@ def raytrax_result():
         power=1e6,
     )
 
-    return trace(eq_interp, profiles, beam)
+    return trace(eq_interp, profiles, beam).trimmed()
 
 
 @pytest.fixture(scope="module")

@@ -72,6 +72,7 @@ def _straight_beam_profile(n: int = 20) -> BeamProfile:
         magnetic_field=jnp.ones((n, 3)) * 2.5,
         normalized_effective_radius=s,
         linear_power_density=jnp.exp(-((s - 0.5) ** 2) / 0.05),  # Gaussian peak
+        valid=jnp.ones(n, dtype=bool),
     )
 
 

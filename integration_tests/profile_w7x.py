@@ -206,7 +206,7 @@ def main():
     print("=" * 80)
 
     t0 = time.perf_counter()
-    result = trace(eq, profiles, beam)
+    result = trace(eq, profiles, beam).trimmed()
     jax.block_until_ready(result.beam_profile.position)
     t_compile = time.perf_counter() - t0
     print(f"  First trace (with compilation): {format_time(t_compile)}")
@@ -229,7 +229,7 @@ def main():
     # Warmup
     print("  Warming up...")
     for _ in range(2):
-        result = trace(eq, profiles, beam)
+        result = trace(eq, profiles, beam).trimmed()
         jax.block_until_ready(result.beam_profile.position)
 
     # Timed runs
@@ -237,7 +237,7 @@ def main():
     times = []
     for i in range(20):
         t0 = time.perf_counter()
-        result = trace(eq, profiles, beam)
+        result = trace(eq, profiles, beam).trimmed()
         jax.block_until_ready(result.beam_profile.position)
         elapsed = time.perf_counter() - t0
         times.append(elapsed)
