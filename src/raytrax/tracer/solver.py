@@ -578,13 +578,61 @@ _event = diffrax.Event(
     direction=(False, False),
 )
 
+
+@jax.custom_jvp
+def _with_edge_gradient(y0, y1, interpolators, nfp, k0, k1):
+    """Keep the step and include motion of the absorption boundary in its JVP."""
+    return y1
+
+
+@_with_edge_gradient.defjvp
+def _with_edge_gradient_jvp(primals, tangents):
+    _, y1, _, _, k0, k1 = primals
+
+    def crossing_fraction(start, end, interpolators, nfp):
+        te = interpolators.electron_temperature
+        edge = te.x[-1]
+        a = _eval_rho(start[:3], interpolators, nfp) - edge
+        b = _eval_rho(end[:3], interpolators, nfp) - edge
+        crosses = (
+            ((a <= 0) != (b <= 0))
+            & (te.f[-1] > absorption._MIN_TEMPERATURE_KEV)
+            & (interpolators.electron_density(edge) > 0)
+        )
+        return jnp.where(crosses, a / jnp.where(crosses, a - b, 1.0), 0.0)
+
+    # Temperature is zero outside the profile. If absorption jumps at its
+    # edge, differentiating the stages misses the change in the time spent
+    # inside. For a crossing at fraction u of the step the missing term is
+    # (k0 - k1) du, with k = dt * d(tau)/dt on the two sides of the jump.
+    def jump():
+        _, du = jax.jvp(crossing_fraction, primals[:4], tangents[:4])
+        return (k0 - k1) * du
+
+    changes = (k0 == 0) != (k1 == 0)
+    correction = jax.lax.cond(changes, jump, lambda: 0.0)
+    return y1, tangents[1].at[6].add(correction)
+
+
+class _Bosh3(diffrax.Bosh3):
+    """Use the first and last stages at the two ends of the step."""
+
+    def step(self, terms, t0, t1, y0, args, solver_state, made_jump):
+        y1, error, dense, state, result = super().step(
+            terms, t0, t1, y0, args, solver_state, made_jump
+        )
+        k = dense["k"]
+        y1 = _with_edge_gradient(y0, y1, args[1], args[2], k[0, 6], k[-1, 6])
+        return y1, error, dict(dense, y1=y1), state, result
+
+
 _term = diffrax.ODETerm(_right_hand_side)  # type: ignore[arg-type]
 # Third order on purpose: the right-hand side contains the gradients of the
 # interpolated B and rho, whose derivatives jump at the grid cell faces, so it is
 # only piecewise smooth. Higher-order tableaus lose their order on such a right-hand
 # side, and Bosh3 reaches a given accuracy with the fewest right-hand-side
 # evaluations.
-_solver = diffrax.Bosh3()
+_solver = _Bosh3()
 
 
 def _solve(
