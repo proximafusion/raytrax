@@ -6,6 +6,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from raytrax.equilibrium.interpolate import (
+    build_magnetic_field_interpolator,
+    build_rho_interpolator,
+)
 from raytrax.tracer import ray, solver
 from raytrax.tracer.buffers import Interpolators
 from raytrax.types import TracerSettings
@@ -252,6 +256,49 @@ def test_exit_margin_applies_once_the_ray_has_met_plasma():
     np.testing.assert_allclose(
         solver._cond_terminate(0.0, y.at[8].set(0.1), args), 1.05 - 0.5
     )
+
+
+def _grid_interpolators(config):
+    return dataclasses.replace(
+        _mock_interpolators(),
+        magnetic_field=build_magnetic_field_interpolator(config),
+        rho=build_rho_interpolator(config),
+    )
+
+
+def test_diagnostic_gradient_ignores_padding(w7x_magnetic_configuration):
+    """A field sample is linear in the scale even when followed by inf padding."""
+    config = w7x_magnetic_configuration
+    ys = jnp.zeros((5, 8)).at[0, 0].set(5.95).at[1:].set(jnp.inf)
+
+    def b_phi(scale):
+        c = dataclasses.replace(config, magnetic_field=scale * config.magnetic_field)
+        diag = solver._compute_beam_diagnostics(ys, _grid_interpolators(c), c.nfp)
+        return diag.magnetic_field[0, 1]
+
+    value, derivative = jax.value_and_grad(b_phi)(1.0)
+    assert abs(value) > 1.0
+    np.testing.assert_allclose(derivative, value, rtol=1e-12)
+
+
+def test_diagnostic_vjp_shares_the_equilibrium_grid(w7x_magnetic_configuration):
+    """The reverse pass must not save a whole grid per point of the ray."""
+    config = w7x_magnetic_configuration
+    n = TracerSettings().max_steps + 1
+
+    @jax.jit
+    def diagnostics(field, rho, ys):
+        c = dataclasses.replace(config, magnetic_field=field, rho=rho)
+        return solver._compute_beam_diagnostics(ys, _grid_interpolators(c), c.nfp)
+
+    # Inspect shapes only. Materialising the old pullback would take over 50 GiB.
+    def pullback(field, rho, ys):
+        return jax.vjp(diagnostics, field, rho, ys)[1]
+
+    saved = jax.eval_shape(
+        pullback, config.magnetic_field, config.rho, jax.ShapeDtypeStruct((n, 8), float)
+    )
+    assert all(a.size < n * config.rho.size for a in jax.tree.leaves(saved))
 
 
 def test_quantities_computed_during_solve():
