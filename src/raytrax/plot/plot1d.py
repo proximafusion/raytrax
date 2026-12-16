@@ -66,8 +66,9 @@ def plot_linear_power_density(beam_profile: BeamProfile, ax=None):
     Returns:
         Matplotlib axis.
     """
-    s = np.array(beam_profile.arc_length)
-    p = np.array(beam_profile.linear_power_density)
+    valid = np.asarray(beam_profile.valid)
+    s = np.array(beam_profile.arc_length)[valid]
+    p = np.array(beam_profile.linear_power_density)[valid]
 
     if ax is None:
         _, ax = plt.subplots()

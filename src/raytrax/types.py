@@ -1,6 +1,7 @@
 """Public data types for the raytrax API: beam inputs, trace outputs, and shared utilities."""
 
-from dataclasses import dataclass, fields
+import warnings
+from dataclasses import dataclass, fields, replace
 from dataclasses import field as dataclass_field
 from typing import Any, Literal, TypeVar
 
@@ -114,7 +115,18 @@ class Beam:
 @jax.tree_util.register_dataclass
 @dataclass
 class BeamProfile:
-    """Beam profile in real space resulting from tracing."""
+    """Beam profile in real space resulting from tracing.
+
+    `trace` returns arrays of fixed length `TracerSettings.max_steps + 1`, so that
+    it works under `jax.jit`, `jax.vmap` and `jax.grad`. Only the entries where
+    `valid` is set belong to the ray; the rest is padding, which is NaN, except in
+    `linear_power_density`, where it is 0. `TraceResult.trimmed` removes the padding.
+
+    Under `jax.grad`, replace the padding before computing with it, e.g.
+    `jnp.where(profile.valid, profile.arc_length, 0.0)`, not only afterwards:
+    the derivative of an expression at a NaN entry is NaN, and masking the result
+    multiplies it by zero, which keeps it NaN.
+    """
 
     position: jt.Float[jax.Array, "npoints 3"]
     """The position of the beam in cartesian coordinates."""
@@ -145,6 +157,9 @@ class BeamProfile:
 
     linear_power_density: jt.Float[jax.Array, " npoints"]
     """The linear power density along the beam."""
+
+    valid: jt.Bool[jax.Array, " npoints"]
+    """Whether each entry belongs to the ray. The valid entries come first."""
 
 
 @jax.tree_util.register_dataclass
@@ -207,6 +222,69 @@ class TraceResult:
     1e-6. That is the case for a launch from vacuum, the only one supported. H is
     conserved along the ray, so a ray for which this is not set stays off the
     dispersion surface."""
+
+    ran_out_of_steps: jt.Bool[jax.Array, ""]
+    """Whether the ODE solve used up `TracerSettings.max_steps`; `incomplete` is
+    then set."""
+
+    reached_max_arc_length: jt.Bool[jax.Array, ""]
+    """Whether the ray was stopped at `TracerSettings.max_arc_length`; `incomplete`
+    is then set."""
+
+    def trimmed(self) -> "TraceResult":
+        """Return this result with the padding removed from `beam_profile`.
+
+        This runs on the host, so it cannot be used under `jax.jit`, `jax.vmap` or
+        `jax.grad`, and it only takes the result of a single trace.
+
+        Warns:
+            RuntimeWarning: If the solve stopped before the ray left the plasma or
+                was absorbed (`incomplete`), or the beam does not start in vacuum
+                (`launched_on_hamiltonian` not set).
+        """
+        valid = np.asarray(self.beam_profile.valid)
+        if valid.ndim != 1:
+            raise ValueError(
+                "trimmed() takes the result of a single trace, but beam_profile.valid "
+                f"has shape {valid.shape}."
+            )
+        n = int(valid.sum())
+        # Slice on the host: eager JAX slicing to a new length n compiles a program per
+        # op and length, so every new trajectory length would recompile.
+        profile = jax.tree.map(
+            lambda x: jnp.asarray(np.asarray(x)[:n]), self.beam_profile
+        )
+
+        if not bool(self.launched_on_hamiltonian):
+            warnings.warn(
+                "The beam does not start in vacuum: the ray-tracing Hamiltonian at "
+                "Beam.position is not zero. Only a launch from vacuum is supported; "
+                "this ray is traced off the dispersion surface.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        if bool(self.incomplete):
+            if bool(self.stopped_at_resonance):
+                cause = (
+                    "stopped the ray at a resonance of the cold dispersion relation "
+                    "(upper-hybrid layer, where n_perp reached "
+                    "TracerSettings.max_refractive_index_perp)"
+                )
+            elif bool(self.ran_out_of_steps):
+                cause = f"ran out of steps (TracerSettings.max_steps={valid.size - 1})"
+            elif bool(self.reached_max_arc_length):
+                cause = "reached TracerSettings.max_arc_length"
+            else:
+                cause = "failed (e.g. a non-finite state)"
+            s_end = float(profile.arc_length[-1])
+            warnings.warn(
+                f"The ODE solver {cause} at arc length {s_end:.3g} m, before the ray "
+                "left the plasma or was absorbed, so the absorbed power may be "
+                "underestimated.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return replace(self, beam_profile=profile)
 
 
 @jax.tree_util.register_dataclass

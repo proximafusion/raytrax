@@ -93,12 +93,12 @@ result = raytrax.trace(
     magnetic_configuration=mag_conf,
     radial_profiles=profiles,
     beam=beam,
-)
+).trimmed()
 ```
 
-The returned [`TraceResult`][raytrax.types.TraceResult] contains:
+`trace` returns a [`TraceResult`][raytrax.types.TraceResult] whose arrays along the beam have the fixed length `TracerSettings.max_steps + 1`, padded after the end of the ray, so that `trace` works under `jax.jit`, `jax.vmap` and `jax.grad`. [`trimmed()`][raytrax.types.TraceResult.trimmed] removes the padding and warns if the trace is incomplete or the beam does not start in vacuum; use it whenever you inspect a single trace. The result contains:
 
-- `beam_profile` — a [`BeamProfile`][raytrax.types.BeamProfile] with quantities along the beam trajectory in Cartesian space: position, arc length, refractive index, optical depth, absorption coefficient, electron density, electron temperature, magnetic field, effective minor radius $\rho$, and linear power density.
+- `beam_profile` — a [`BeamProfile`][raytrax.types.BeamProfile] with quantities along the beam trajectory in Cartesian space: position, arc length, refractive index, optical depth, absorption coefficient, electron density, electron temperature, magnetic field, effective minor radius $\rho$, and linear power density, as well as a mask `valid` of the entries that belong to the ray.
 - `radial_profile` — a [`RadialProfile`][raytrax.types.RadialProfile] with the volumetric power deposition density as a function of $\rho$.
 - `absorbed_power` — total power absorbed by the plasma in W.
 - `absorbed_power_fraction` — fraction of the input beam power absorbed, i.e. $1 - e^{-\tau}$.
@@ -106,6 +106,7 @@ The returned [`TraceResult`][raytrax.types.TraceResult] contains:
 - `deposition_rho_mean` / `deposition_rho_std` — volume-weighted mean and standard deviation of the deposition location in $\rho$.
 - `incomplete` — whether the solve stopped before the ray left the plasma or was absorbed (out of steps, `max_arc_length` reached, stopped at a resonance, or a solver failure); the absorbed power is then underestimated (see [Solver Settings](tuning.md)).
 - `stopped_at_resonance` — whether the ray was stopped in front of the upper-hybrid resonance (see [limitations](limitations.md)).
+- `ran_out_of_steps` / `reached_max_arc_length` — whether the solve stopped at `max_steps` or `max_arc_length`.
 
 ## Jupyter Notebooks
 

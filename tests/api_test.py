@@ -14,7 +14,6 @@ from raytrax.api import (
     _bin_power_deposition,
     _bin_volumes,
     _deposition_stats,
-    _next_power_of_two,
     trace,
 )
 from raytrax.equilibrium.fourier import dvolume_drho
@@ -116,7 +115,7 @@ def test_trace_w7x_beam(w7x_wout):
     )
 
     interpolator = MagneticConfiguration.from_vmec_wout(w7x_wout)
-    result = trace(interpolator, radial_profiles, beam)
+    result = trace(interpolator, radial_profiles, beam).trimmed()
 
     assert hasattr(result, "beam_profile")
     assert hasattr(result, "radial_profile")
@@ -151,7 +150,7 @@ def test_default_tolerances_resolve_narrow_deposition(
         power=1e6,
     )
 
-    result = trace(w7x_magnetic_configuration, profiles, beam)
+    result = trace(w7x_magnetic_configuration, profiles, beam).trimmed()
     reference = trace(
         w7x_magnetic_configuration,
         profiles,
@@ -159,7 +158,7 @@ def test_default_tolerances_resolve_narrow_deposition(
         settings=TracerSettings(
             relative_tolerance=1e-9, absolute_tolerance=1e-11, max_steps=8192
         ),
-    )
+    ).trimmed()
 
     np.testing.assert_allclose(
         result.deposition_rho_mean, reference.deposition_rho_mean, rtol=0, atol=1e-3
@@ -215,7 +214,7 @@ def test_o_mode_reflects_at_narrow_overdense_layer(
         mode="O",
         power=1e6,
     )
-    result = trace(tokamak_magnetic_configuration, profiles, beam)
+    result = trace(tokamak_magnetic_configuration, profiles, beam).trimmed()
     # N_perp^2 = 1 - n_e/n_crit. Its outer zero is at R = 3.7494761 m.
     radius = np.asarray(result.beam_profile.position)[:, 0]
     np.testing.assert_allclose(radius.min(), 3.7494761, rtol=0, atol=2e-5)
@@ -243,7 +242,7 @@ def test_ray_stays_on_dispersion_surface_with_finite_edge_density(
         mode="O",
         power=1e6,
     )
-    result = trace(tokamak_magnetic_configuration, profiles, beam)
+    result = trace(tokamak_magnetic_configuration, profiles, beam).trimmed()
     bp = result.beam_profile
 
     n_vec = np.asarray(bp.refractive_index)
@@ -287,7 +286,7 @@ def test_finite_edge_density_matches_converged_trace(tokamak_magnetic_configurat
         mode="O",
         power=1e6,
     )
-    result = trace(tokamak_magnetic_configuration, profiles, beam)
+    result = trace(tokamak_magnetic_configuration, profiles, beam).trimmed()
     converged = trace(
         tokamak_magnetic_configuration,
         profiles,
@@ -295,7 +294,7 @@ def test_finite_edge_density_matches_converged_trace(tokamak_magnetic_configurat
         settings=TracerSettings(
             relative_tolerance=1e-7, absolute_tolerance=1e-9, max_step_size=0.005
         ),
-    )
+    ).trimmed()
     assert not result.incomplete and not converged.incomplete
     np.testing.assert_allclose(result.optical_depth, converged.optical_depth, rtol=5e-3)
 
@@ -344,8 +343,8 @@ def test_ray_is_reflected_at_its_cutoff(
             max_step_size=0.002,
             max_steps=65536,
         ),
-    )
-    result = trace(tokamak_magnetic_configuration, profiles, beam)
+    ).trimmed()
+    result = trace(tokamak_magnetic_configuration, profiles, beam).trimmed()
     for traced in (result, converged):
         assert not traced.incomplete
         bp = traced.beam_profile
@@ -420,8 +419,8 @@ def test_x_mode_ray_turns_at_the_fold_and_reflects_between_the_folds(
             max_step_size=0.004,
             max_steps=8192,
         ),
-    )
-    result = trace(tokamak_magnetic_configuration, profiles, beam)
+    ).trimmed()
+    result = trace(tokamak_magnetic_configuration, profiles, beam).trimmed()
 
     for traced, tolerance in ((result, 1e-3), (converged, 1e-5)):
         assert not traced.incomplete
@@ -500,7 +499,6 @@ def test_optical_depth_gradient_matches_finite_differences(
             tokamak_magnetic_configuration,
             profiles,
             beam,
-            trim=False,
             settings=settings,
         )
         tau = result.beam_profile.optical_depth
@@ -545,9 +543,7 @@ def test_optical_depth_gradient_matches_finite_differences_on_w7x(
             mode="O",
             power=1e6,
         )
-        result = trace(
-            w7x_magnetic_configuration, profiles, beam, trim=False, settings=settings
-        )
+        result = trace(w7x_magnetic_configuration, profiles, beam, settings=settings)
         return result.optical_depth, result.incomplete
 
     theta, h = 0.02, 1e-3
@@ -590,11 +586,7 @@ def test_launched_on_hamiltonian_flags_launches_off_the_dispersion_surface(
         tokamak_magnetic_configuration
     )
     inside = replace(in_vacuum, position=jnp.array([3.8, 0.0, 0.0]))  # rho = 0.8
-    run = jax.jit(
-        functools.partial(
-            trace, trim=False, settings=TracerSettings(max_arc_length=0.5)
-        )
-    )
+    run = jax.jit(functools.partial(trace, settings=TracerSettings(max_arc_length=0.5)))
 
     def launched_on_hamiltonian(beam):
         return bool(
@@ -609,13 +601,15 @@ def test_launched_on_hamiltonian_flags_launches_off_the_dispersion_surface(
 
     settings = TracerSettings(max_arc_length=0.5)
     with pytest.warns(RuntimeWarning, match="does not start in vacuum"):
-        trace(tokamak_magnetic_configuration, profiles, inside, settings=settings)
+        trace(
+            tokamak_magnetic_configuration, profiles, inside, settings=settings
+        ).trimmed()
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message=".*does not start in vacuum.*")
         with pytest.warns(RuntimeWarning, match="max_arc_length"):
             trace(
                 tokamak_magnetic_configuration, profiles, in_vacuum, settings=settings
-            )
+            ).trimmed()
 
 
 def test_length_of_beam_direction_has_no_effect(tokamak_magnetic_configuration):
@@ -640,7 +634,6 @@ def test_length_of_beam_direction_has_no_effect(tokamak_magnetic_configuration):
             tokamak_magnetic_configuration,
             profiles,
             replace(beam, direction=direction),
-            trim=False,
         )
 
     def optical_depth(direction):
@@ -678,7 +671,9 @@ def test_tracer_settings_non_default_runs_under_jit(tokamak_magnetic_configurati
         max_arc_length=15.0,
     )
 
-    result = trace(tokamak_magnetic_configuration, profiles, beam, settings=settings)
+    result = trace(
+        tokamak_magnetic_configuration, profiles, beam, settings=settings
+    ).trimmed()
 
     assert jnp.isfinite(result.absorbed_power)
     assert jnp.isfinite(result.optical_depth)
@@ -704,13 +699,13 @@ def test_step_limit_is_reported_instead_of_silently_truncating(
     with pytest.warns(RuntimeWarning, match="max_steps=16"):
         truncated = trace(
             tokamak_magnetic_configuration, profiles, beam, settings=short
-        )
+        ).trimmed()
     assert bool(truncated.incomplete)
     # The budget counts rejected steps as well, so at most 17 points are saved.
     assert truncated.beam_profile.arc_length.shape[0] <= 17
 
-    # trim=False must stay traceable: the flag is a traced array, not a Python bool.
-    padded = jax.jit(functools.partial(trace, trim=False, settings=short))(
+    # trace must stay traceable: the flag is a traced array, not a Python bool.
+    padded = jax.jit(functools.partial(trace, settings=short))(
         tokamak_magnetic_configuration, profiles, beam
     )
     assert bool(padded.incomplete)
@@ -720,11 +715,102 @@ def test_step_limit_is_reported_instead_of_silently_truncating(
         profiles,
         beam,
         settings=TracerSettings(max_steps=128),
-    )
+    ).trimmed()
     assert not bool(complete.incomplete)
     assert float(complete.absorbed_power_fraction) > 0.99
     # The ray stops where exp(-tau) reaches 1e-3, not at the end of the step past it.
     np.testing.assert_allclose(complete.optical_depth, np.log(1e3), rtol=1e-6)
+
+
+def test_beam_profile_is_padded_and_trimmed_removes_the_padding(
+    tokamak_magnetic_configuration,
+):
+    """trace pads beam_profile after the end of the ray; trimmed() removes it."""
+    beam, profiles = _make_tokamak_beam_and_profiles(tokamak_magnetic_configuration)
+    padded = trace(tokamak_magnetic_configuration, profiles, beam)
+    profile = padded.beam_profile
+    valid = np.asarray(profile.valid)
+    n = int(valid.sum())
+    assert valid.shape == (TracerSettings().max_steps + 1,)
+    assert 1 < n < valid.size
+    assert np.all(valid[:n]) and not np.any(valid[n:])
+    for name in (
+        "position",
+        "arc_length",
+        "refractive_index",
+        "optical_depth",
+        "absorption_coefficient",
+        "electron_density",
+        "electron_temperature",
+        "magnetic_field",
+        "normalized_effective_radius",
+    ):
+        values = np.asarray(getattr(profile, name))
+        assert np.all(np.isfinite(values[:n])), name
+        assert np.all(np.isnan(values[n:])), name
+    power_density = np.asarray(profile.linear_power_density)
+    assert np.all(np.isfinite(power_density[:n]))
+    assert np.all(power_density[n:] == 0.0)
+
+    trimmed = padded.trimmed()
+    assert trimmed.beam_profile.arc_length.shape == (n,)
+    assert np.all(np.asarray(trimmed.beam_profile.valid))
+    np.testing.assert_array_equal(
+        trimmed.beam_profile.position, np.asarray(profile.position)[:n]
+    )
+    np.testing.assert_array_equal(trimmed.optical_depth, padded.optical_depth)
+    np.testing.assert_allclose(
+        trimmed.optical_depth, trimmed.beam_profile.optical_depth[-1], rtol=1e-12
+    )
+
+
+def test_gradient_of_a_loss_on_the_beam_profile_is_finite(
+    tokamak_magnetic_configuration,
+):
+    """The padding does not leak NaN into the gradient once it is replaced.
+
+    The plasma quantities along the ray are evaluated at the padded positions too;
+    a NaN derivative there would reach the ODE adjoint even though the padded
+    entries get a zero cotangent.
+    """
+    beam, profiles = _make_tokamak_beam_and_profiles(tokamak_magnetic_configuration)
+    d0 = jnp.array([-1.0, 0.0, 0.0])
+    e = jnp.array([0.0, 0.0, 1.0])
+
+    def loss(theta):
+        direction = jnp.cos(theta) * d0 + jnp.sin(theta) * e
+        profile = trace(
+            tokamak_magnetic_configuration,
+            profiles,
+            replace(beam, direction=direction),
+        ).beam_profile
+        rho = jnp.where(profile.valid, profile.normalized_effective_radius, 0.0)
+        weight = jnp.exp(-(((rho - 0.3) / 0.1) ** 2))
+        return jnp.sum(profile.linear_power_density * weight)
+
+    value, gradient = jax.jit(jax.value_and_grad(loss))(0.05)
+    assert np.isfinite(value) and float(value) > 0
+    assert np.isfinite(gradient) and float(gradient) != 0
+
+
+def test_trace_vmaps_over_beams(tokamak_magnetic_configuration):
+    """trace works under jax.vmap; trimmed() refuses a batched result."""
+    beam, profiles = _make_tokamak_beam_and_profiles(tokamak_magnetic_configuration)
+    directions = jnp.array([[-1.0, 0.0, 0.0], [-1.0, 0.1, 0.05]])
+
+    def run(direction):
+        return trace(
+            tokamak_magnetic_configuration,
+            profiles,
+            replace(beam, direction=direction),
+        )
+
+    batched = jax.vmap(run)(directions)
+    assert batched.optical_depth.shape == (2,)
+    for direction, tau in zip(directions, batched.optical_depth):
+        np.testing.assert_allclose(tau, run(direction).optical_depth, rtol=1e-6)
+    with pytest.raises(ValueError, match="single trace"):
+        batched.trimmed()
 
 
 def test_ray_stops_at_the_upper_hybrid_resonance(tokamak_magnetic_configuration):
@@ -752,7 +838,7 @@ def test_ray_stops_at_the_upper_hybrid_resonance(tokamak_magnetic_configuration)
     )
 
     with pytest.warns(RuntimeWarning, match="resonance"):
-        result = trace(tokamak_magnetic_configuration, profiles, beam)
+        result = trace(tokamak_magnetic_configuration, profiles, beam).trimmed()
 
     assert bool(result.stopped_at_resonance)
     assert bool(result.incomplete)
@@ -774,11 +860,9 @@ def test_ray_stops_at_the_upper_hybrid_resonance(tokamak_magnetic_configuration)
     # The power that arrives at the layer is not counted as absorbed.
     assert float(result.absorbed_power_fraction) < 1e-3
 
-    # trim=False must stay traceable, and the default settings must already be
+    # trace must stay traceable, and the default settings must already be
     # converged: the layer is approached with resolved steps.
-    padded = jax.jit(functools.partial(trace, trim=False))(
-        tokamak_magnetic_configuration, profiles, beam
-    )
+    padded = jax.jit(trace)(tokamak_magnetic_configuration, profiles, beam)
     assert bool(padded.stopped_at_resonance)
     with pytest.warns(RuntimeWarning, match="resonance"):
         fine = trace(
@@ -791,19 +875,19 @@ def test_ray_stops_at_the_upper_hybrid_resonance(tokamak_magnetic_configuration)
                 max_step_size=2e-3,
                 max_steps=8192,
             ),
-        )
+        ).trimmed()
     np.testing.assert_allclose(
         profile.position[-1], fine.beam_profile.position[-1], atol=1e-4
     )
 
     # The stop follows TracerSettings.max_refractive_index_perp.
-    with pytest.warns(RuntimeWarning, match="max_refractive_index_perp=5"):
+    with pytest.warns(RuntimeWarning, match="max_refractive_index_perp"):
         earlier = trace(
             tokamak_magnetic_configuration,
             profiles,
             beam,
             settings=TracerSettings(max_refractive_index_perp=5.0),
-        )
+        ).trimmed()
     n_end = np.asarray(earlier.beam_profile.refractive_index[-1])
     b_end = np.asarray(earlier.beam_profile.magnetic_field[-1])
     np.testing.assert_allclose(
@@ -812,7 +896,9 @@ def test_ray_stops_at_the_upper_hybrid_resonance(tokamak_magnetic_configuration)
     assert float(earlier.beam_profile.arc_length[-1]) < float(profile.arc_length[-1])
 
     # The O mode crosses the same layer without a resonance.
-    o_mode = trace(tokamak_magnetic_configuration, profiles, replace(beam, mode="O"))
+    o_mode = trace(
+        tokamak_magnetic_configuration, profiles, replace(beam, mode="O")
+    ).trimmed()
     assert not bool(o_mode.stopped_at_resonance)
     assert not bool(o_mode.incomplete)
 
@@ -842,7 +928,7 @@ def test_ray_leaving_the_plasma_stops_at_the_exit_condition(w7x_wout):
         electron_temperature=8.0 * (1 - rho**2),
     )
 
-    result = trace(configuration, profiles, beam)
+    result = trace(configuration, profiles, beam).trimmed()
 
     assert not bool(result.incomplete)
     assert np.all(np.diff(result.beam_profile.arc_length) > 0)
@@ -891,7 +977,7 @@ def test_ray_leaving_the_plasma_beyond_the_field_grid_stops_at_the_exit_conditio
         electron_temperature=3.0 * (1 - rho**2),
     )
 
-    result = trace(configuration, profiles, beam)
+    result = trace(configuration, profiles, beam).trimmed()
 
     assert not bool(result.incomplete)
     np.testing.assert_allclose(
@@ -906,14 +992,14 @@ def test_tracer_settings_max_arc_length_limits_trajectory(
     """A short max_arc_length stops the ray at that length and flags it incomplete."""
     beam, profiles = _make_tokamak_beam_and_profiles(tokamak_magnetic_configuration)
 
-    result_default = trace(tokamak_magnetic_configuration, profiles, beam)
+    result_default = trace(tokamak_magnetic_configuration, profiles, beam).trimmed()
     with pytest.warns(RuntimeWarning, match="max_arc_length"):
         result_short = trace(
             tokamak_magnetic_configuration,
             profiles,
             beam,
             settings=TracerSettings(max_arc_length=0.5),
-        )
+        ).trimmed()
     assert bool(result_short.incomplete)
     assert not bool(result_default.incomplete)
 
@@ -943,7 +1029,7 @@ def test_arc_length_limit_before_plasma_entry(
     with pytest.warns(RuntimeWarning) as emitted:
         result = trace(
             tokamak_magnetic_configuration, profiles, beam, settings=settings
-        )
+        ).trimmed()
 
     np.testing.assert_allclose(result.beam_profile.arc_length[-1], 0.02, atol=1e-8)
     np.testing.assert_allclose(
@@ -976,7 +1062,7 @@ def test_ray_crossing_the_edge_layer_goes_on_to_the_plasma(
         power=1e6,
     )
 
-    result = trace(tokamak_magnetic_configuration, profiles, beam)
+    result = trace(tokamak_magnetic_configuration, profiles, beam).trimmed()
 
     radius = np.asarray(result.beam_profile.normalized_effective_radius)
     x = np.asarray(result.beam_profile.position)[:, 0]
@@ -1127,7 +1213,7 @@ def test_bin_power_deposition_conserves_power_along_a_flux_surface(ulps):
     np.testing.assert_allclose(total_deposited, 1 - np.exp(-3.0), rtol=1e-12)
 
 
-@pytest.mark.parametrize("trim", [True, False])
+@pytest.mark.parametrize("trim", [True, False], ids=["trimmed", "padded"])
 def test_optically_thin_absorbed_power(tokamak_magnetic_configuration, trim):
     """A small positive optical depth gives a nonzero absorbed and deposited power."""
     config = tokamak_magnetic_configuration
@@ -1140,9 +1226,9 @@ def test_optically_thin_absorbed_power(tokamak_magnetic_configuration, trim):
         mode="O",
         power=1e6,
     )
-    result = trace(
-        config, profiles, beam, trim=trim, settings=TracerSettings(max_steps=384)
-    )
+    result = trace(config, profiles, beam, settings=TracerSettings(max_steps=384))
+    if trim:
+        result = result.trimmed()
     tau = float(result.optical_depth)
     assert 0 < tau < np.finfo(float).eps / 2
     expected = -np.expm1(-tau)
@@ -1194,12 +1280,9 @@ def test_bin_power_with_padded_zeros():
 def test_bin_power_full_padded_arrays_match_trimmed():
     """inf-padded tail in all three arrays does not change the deposited power.
 
-    This regression test covers the sanitization path in _bin_power_deposition.
-    trace(trim=True) passes power-of-2 bucketed slices (not the full max_steps+1
-    buffer), so the padded region is small (at most bucket-n entries of inf);
-    this test exercises the same sanitization with a larger pad to confirm
-    robustness. diffrax fills arc_length, ode_state (→ optical_depth), and
-    normalized_effective_radius with inf for every unused slot.
+    This covers the sanitization path in _bin_power_deposition. diffrax fills
+    arc_length, ode_state (→ optical_depth), and normalized_effective_radius with
+    inf for every unused slot.
     """
     rho_grid = jnp.linspace(0.0, 1.0, 20)
     dvolume_drho = jnp.ones(20)
@@ -1238,79 +1321,6 @@ def test_bin_power_full_padded_arrays_match_trimmed():
     np.testing.assert_allclose(total_full, total_trimmed, rtol=0.02)
 
 
-def test_next_power_of_two():
-    """_next_power_of_two returns a small set of fixed sizes to cap XLA recompilations.
-
-    The function itself may return a value larger than the actual buffer length
-    (e.g. 4097 → 8192); the caller is responsible for clamping to the buffer
-    size so that full-length traces don't produce a unique shape.
-    """
-    assert _next_power_of_two(1) == 4
-    assert _next_power_of_two(4) == 4
-    assert _next_power_of_two(5) == 8
-    assert _next_power_of_two(8) == 8
-    assert _next_power_of_two(9) == 16
-    assert _next_power_of_two(4096) == 4096
-    # 4097 exceeds the last power-of-two bucket; the caller clamps to buffer length.
-    assert _next_power_of_two(4097) == 8192
-    # Verify the caller-side clamp: min(_next_power_of_two(4097), 4097) == 4097
-    assert min(_next_power_of_two(4097), 4097) == 4097
-
-
-def test_bin_power_bucketed_slice_matches_trimmed():
-    """Power-of-2 bucketed slice gives same deposition as exact trimmed slice.
-
-    trace(trim=True) now passes result.arc_length[:_next_power_of_two(n)] instead of
-    either result.arc_length[:n] (variable shape → recompilation) or result.arc_length
-    (full 4097 knots → spline perturbation). The bucketed slice has at most
-    bucket - n extra inf knots, which the sanitization step pushes well beyond s_max.
-    """
-    rho_grid = jnp.linspace(0.0, 1.0, 20)
-    dvolume_drho = jnp.ones(20)
-
-    n_valid = 13  # not a power of two → bucket = 16
-    n_bucket = _next_power_of_two(n_valid)  # 16
-    n_total = 64  # simulate a larger fixed buffer
-
-    assert n_bucket == 16
-
-    rho_valid = jnp.linspace(0.85, 0.15, n_valid)
-    tau_valid = jnp.linspace(0.0, 3.0, n_valid)
-    s_valid = jnp.linspace(0.0, 1.2, n_valid)
-
-    # Build a full diffrax-style buffer: valid entries then inf padding.
-    rho_buf = jnp.concatenate([rho_valid, jnp.full(n_total - n_valid, jnp.inf)])
-    tau_buf = jnp.concatenate([tau_valid, jnp.full(n_total - n_valid, jnp.inf)])
-    s_buf = jnp.concatenate([s_valid, jnp.full(n_total - n_valid, jnp.inf)])
-
-    result_bucketed = _bin_power_deposition(
-        rho_grid,
-        dvolume_drho,
-        s_buf[:n_bucket],
-        rho_buf[:n_bucket],
-        tau_buf[:n_bucket],
-    )
-    result_trimmed = _bin_power_deposition(
-        rho_grid,
-        dvolume_drho,
-        s_valid,
-        rho_valid,
-        tau_valid,
-    )
-
-    assert result_bucketed.shape == rho_grid.shape
-    assert jnp.all(jnp.isfinite(result_bucketed))
-
-    edges = jnp.concatenate(
-        [rho_grid[:1], 0.5 * (rho_grid[:-1] + rho_grid[1:]), rho_grid[-1:]]
-    )
-    dV = dvolume_drho * jnp.diff(edges)
-    total_bucketed = float(jnp.sum(result_bucketed * dV))
-    total_trimmed = float(jnp.sum(result_trimmed * dV))
-    # Bucketed slice has only 3 extra inf knots → negligible spline perturbation.
-    np.testing.assert_allclose(total_bucketed, total_trimmed, rtol=0.01)
-
-
 def test_bin_power_deposition_single_point_returns_zeros():
     """n_valid=1 (s_max=0) returns an all-zero deposition profile without crashing.
 
@@ -1324,7 +1334,7 @@ def test_bin_power_deposition_single_point_returns_zeros():
     dvolume_drho = jnp.ones(20)
 
     # Single valid point (what diffrax produces for an immediately-terminated trace)
-    # followed by the inf padding that _next_power_of_two(1)==4 would expose.
+    # followed by inf padding.
     arc_length = jnp.array([0.0, jnp.inf, jnp.inf, jnp.inf])
     rho_trajectory = jnp.array([0.5, jnp.inf, jnp.inf, jnp.inf])
     optical_depth = jnp.array([0.0, jnp.inf, jnp.inf, jnp.inf])
@@ -1337,8 +1347,8 @@ def test_bin_power_deposition_single_point_returns_zeros():
     assert jnp.all(result == 0.0), "Single-point trace must return zero deposition"
 
 
-def test_bin_power_large_bucket_profile_matches_trimmed():
-    """n=2049 → bucket=4096 (2047 padding slots) preserves total power and profile shape.
+def test_bin_power_long_padding_preserves_profile():
+    """2047 padding slots after 2049 valid ones preserve total power and profile shape.
 
     Catches rho-padding bugs: using rho=0 for padding knots distorts the cubic
     spline's boundary derivative at s_max, creating artifacts near the trajectory end.
@@ -1346,9 +1356,8 @@ def test_bin_power_large_bucket_profile_matches_trimmed():
     rho_grid = jnp.linspace(0.0, 1.0, 20)
     dvolume_drho = jnp.ones(20)
 
-    n_valid = 2049  # just above a bucket boundary → bucket = 4096
-    n_bucket = _next_power_of_two(n_valid)
-    assert n_bucket == 4096
+    n_valid = 2049
+    n_bucket = 4096
 
     # Last rho is 0.45 (not 0), so zero-padding would distort the boundary derivative.
     rho_valid = jnp.linspace(0.9, 0.45, n_valid)
@@ -1422,7 +1431,7 @@ def test_x1_ray_absorbs_after_crossing_parallel_light_line(w7x_magnetic_configur
         mode="X",
         power=1e6,
     )
-    result = trace(configuration, profiles, beam)
+    result = trace(configuration, profiles, beam).trimmed()
     bp = result.beam_profile
     n_parallel = jnp.sum(
         bp.refractive_index * bp.magnetic_field, axis=1

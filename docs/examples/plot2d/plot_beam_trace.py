@@ -56,8 +56,8 @@ profiles = RadialProfiles(
 # %%
 # ## Running the ray tracer
 #
-# `trace` returns a `TraceResult`.  `trim=True` (the default) removes padding
-# from the output arrays.
+# `trace` returns a `TraceResult` whose arrays along the beam are padded to a
+# fixed length.  `trimmed()` removes the padding.
 
 beam = Beam(
     position=jnp.array(PortA.D1.cartesian),
@@ -73,7 +73,7 @@ beam = Beam(
     power=1e6,
 )
 
-result = trace(mag_conf, profiles, beam)
+result = trace(mag_conf, profiles, beam).trimmed()
 
 tau = float(result.beam_profile.optical_depth[-1])
 print(f"Optical depth tau     = {tau:.3f}")
@@ -112,7 +112,7 @@ beam_up = Beam(
     mode="O",
     power=1e6,
 )
-result_up = trace(mag_conf, profiles, beam_up)
+result_up = trace(mag_conf, profiles, beam_up).trimmed()
 
 import matplotlib.cm as cm
 import matplotlib.colors as mcolors

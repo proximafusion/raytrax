@@ -38,11 +38,10 @@ class Interpolators:
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
 class TraceBuffers:
-    """Raw output from the JIT-compiled trace, before trimming padded buffers.
+    """Raw output from the JIT-compiled trace, padded to a fixed length.
 
-    All arrays are padded to `TracerSettings.max_steps + 1` entries. Invalid
-    entries beyond the last integration step are inf/NaN and must be trimmed by
-    the caller.
+    All arrays are padded to `TracerSettings.max_steps + 1` entries. Entries
+    beyond the last integration step are inf or NaN.
     """
 
     arc_length: jt.Float[jax.Array, " nsteps"]
@@ -62,3 +61,5 @@ class TraceBuffers:
     ran_out_of_steps: jt.Bool[jax.Array, ""]
     """Whether the solve used up `TracerSettings.max_steps`, which counts rejected
     steps as well, so fewer points than that may have been saved."""
+    reached_max_arc_length: jt.Bool[jax.Array, ""]
+    """Whether the ray was stopped at `TracerSettings.max_arc_length`."""

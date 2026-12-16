@@ -227,7 +227,7 @@ def main():
     print("\n" + "=" * 80)
     print("Running raytrax...")
     print("=" * 80)
-    result = trace(eq_interp, profiles, beam)
+    result = trace(eq_interp, profiles, beam).trimmed()
 
     s = np.asarray(result.beam_profile.arc_length)
     tau = np.asarray(result.beam_profile.optical_depth)

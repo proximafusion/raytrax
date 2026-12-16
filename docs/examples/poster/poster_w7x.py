@@ -124,7 +124,7 @@ beam = Beam(
     power=1e6,  # 1 MW
 )
 
-result = trace(mag_conf, profiles, beam)
+result = trace(mag_conf, profiles, beam).trimmed()
 
 tau_final = float(result.beam_profile.optical_depth[-1])
 absorbed = float(result.absorbed_power_fraction)
@@ -323,7 +323,7 @@ plt.show()
 # %%
 # ## Figure 4: Radial power deposition
 #
-# `trace` with the default ``trim=True`` provides a `RadialProfile` binned
+# `trace` provides a `RadialProfile` binned
 # onto 50 flux-surface shells.  The peaked deposition near :math:`\rho \approx 0`
 # is characteristic of on-axis 2nd-harmonic O-mode heating.
 #
