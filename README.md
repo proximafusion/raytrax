@@ -87,7 +87,9 @@ See the [documentation](https://proximafusion.github.io/raytrax/) for a full get
 
 ## Citing Raytrax
 
-If you use Raytrax in your research, please cite it via Zenodo: [doi:10.5281/zenodo.18924104](https://doi.org/10.5281/zenodo.18924104).
+If you use Raytrax in your research, please cite the paper:
+
+D. M. Straub, P. Aleynikov, N. Marushchenko, P. Jurašić, "Raytrax: A Python Package for ECRH Ray Tracing Based on JAX", [arXiv:2612.26254](https://arxiv.org/abs/2612.26254) (2026).
 
 ## Acknowledgements
 

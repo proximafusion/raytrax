@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use Raytrax in your research, please cite it as below."
+message: "If you use Raytrax in your research, please cite the paper below. To refer to the software itself, you can also cite its Zenodo record."
 type: software
 title: "Raytrax: An ECRH Ray Tracer for Fusion Plasmas"
 authors:
@@ -12,3 +12,32 @@ authors:
 repository-code: "https://github.com/proximafusion/raytrax"
 doi: 10.5281/zenodo.18924104
 license: MIT
+preferred-citation:
+  type: article
+  title: "Raytrax: A Python Package for ECRH Ray Tracing Based on JAX"
+  authors:
+    - family-names: Straub
+      given-names: David M.
+      orcid: "https://orcid.org/0000-0001-5762-7339"
+      affiliation: "Munich University of Applied Sciences HM, Munich, Germany"
+    - family-names: Aleynikov
+      given-names: Pavel
+      orcid: "https://orcid.org/0009-0002-3037-3679"
+      affiliation: "Max Planck Institute for Plasma Physics, Greifswald, Germany"
+    - family-names: Marushchenko
+      given-names: Nikolai
+      orcid: "https://orcid.org/0000-0002-5110-9343"
+      affiliation: "Max Planck Institute for Plasma Physics, Greifswald, Germany"
+    - family-names: Jurašić
+      given-names: Philipp
+      orcid: "https://orcid.org/0009-0004-5802-8898"
+      affiliation: "Proxima Fusion GmbH, Munich, Germany"
+  year: 2026
+  month: 12
+  doi: 10.48550/arXiv.2612.26254
+  url: "https://arxiv.org/abs/2612.26254"
+  repository: "arXiv"
+  identifiers:
+    - type: other
+      value: "arXiv:2612.26254"
+      description: "arXiv identifier"
