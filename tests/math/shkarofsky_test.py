@@ -376,3 +376,83 @@ def test_sequence_gradient_matches_finite_differences():
                     2 * step
                 )
                 np.testing.assert_allclose(gradient[i], expected, rtol=1e-6)
+
+
+def test_shkarofsky_higher_orders_finite_at_zero_phi():
+    """F_{q+1/2}(psi, 0) for q >= 1 is finite and equals its Laplace integral."""
+    q_max = 5
+    for psi in (0.0, 0.3, 1.0, 3.5):
+        actual = shkarofsky._shkarofsky_sequence(psi, 0.0, q_max=q_max)
+        for q in range(1, q_max + 1):
+            expected, _ = quad_vec(
+                lambda t, q=q, psi=psi: (
+                    np.exp(-(psi**2) * t / (1 + t)) / (1 + t) ** (q + 0.5)
+                ),
+                0,
+                np.inf,
+                epsabs=1e-14,
+                epsrel=1e-13,
+            )
+            np.testing.assert_allclose(
+                actual[q],
+                expected,
+                rtol=1e-11,
+                atol=0.0,
+                err_msg=f"F_{{{q}+1/2}} failed at phi=0, psi={psi}",
+            )
+
+
+def test_shkarofsky_derivatives_finite_at_zero_alpha():
+    """For q >= 2, F_{q+1/2} is C^1 across alpha_s = 0 in both forward and reverse mode."""
+    f = 128e9
+    w = 2.0 * np.pi * f
+    mu = 200.0
+    q_max = 5
+    for n_par in (0.0, 0.0625, 0.5):
+        # Exact alpha_{-2} = n_par^2 / 2 - (1 - (-2) * w_c / w) = 0
+        f_ce = f * (1.0 - n_par**2 / 2.0) / 2.0
+        w_c = -2.0 * np.pi * f_ce
+        psi = n_par * np.sqrt(mu / 2.0)
+        dphi2_dwc = -2.0 * mu / w
+        dphi2_dnpar = mu * n_par
+        dp_dnpar = mu * n_par
+
+        for q in range(2, q_max + 1):
+
+            def fn(wc, np_val, q=q):
+                return shkarofsky.shkarofsky(-2, mu, np_val, w, wc, q_max=q_max)[q].real
+
+            val, jvp_wc = jax.jvp(lambda wc: fn(wc, n_par), (w_c,), (1.0,))
+            grad_wc = jax.grad(fn, argnums=0)(w_c, n_par)
+            grad_npar = jax.grad(fn, argnums=1)(w_c, n_par)
+
+            # Exact derivatives from the Laplace integral at phi^2 = 0:
+            # dF_{q+1/2}/d(phi^2) = F_{q-1/2} - F_{q+1/2},
+            # dF_{q+1/2}/d(psi^2) = F_{q+3/2} - F_{q+1/2}.
+            exact_dphi2, _ = quad_vec(
+                lambda t, q=q, psi=psi: (
+                    t * np.exp(-(psi**2) * t / (1 + t)) / (1 + t) ** (q + 0.5)
+                ),
+                0,
+                np.inf,
+                epsabs=1e-14,
+                epsrel=1e-13,
+            )
+            exact_dp, _ = quad_vec(
+                lambda t, q=q, psi=psi: (
+                    -(t / (1 + t))
+                    * np.exp(-(psi**2) * t / (1 + t))
+                    / (1 + t) ** (q + 0.5)
+                ),
+                0,
+                np.inf,
+                epsabs=1e-14,
+                epsrel=1e-13,
+            )
+            expected_wc = exact_dphi2 * dphi2_dwc
+            expected_npar = exact_dp * dp_dnpar + exact_dphi2 * dphi2_dnpar
+
+            assert np.isfinite(val)
+            np.testing.assert_allclose(jvp_wc, expected_wc, rtol=1e-10, atol=1e-20)
+            np.testing.assert_allclose(grad_wc, expected_wc, rtol=1e-10, atol=1e-20)
+            np.testing.assert_allclose(grad_npar, expected_npar, rtol=1e-10, atol=1e-12)

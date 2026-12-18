@@ -178,10 +178,12 @@ def _sequence_values(
     is_psi_small = jnp.abs(psi) < _PSI_TOLERANCE_RECUR
 
     # Upward recurrence, eq. 26, psi != 0 branch, with a safe denominator below
-    # the threshold, where its values are not used.
+    # the threshold, where its values are not used. For q = 2, cancel phi in
+    # phi² * F_{1/2} = -(phi / 2) * (Z(psi - phi) + Z(-psi - phi)) so phi = 0
+    # does not produce 0 * inf = NaN.
     inverse_p = 1 / jnp.where(is_psi_small, 1.0, p)
-    upward = [f0, f1]
-    for q in range(2, q_max + 1):
+    upward = [f0, f1, (1 - 0.5 * phi * (z_plus + z_minus) - 0.5 * f1) * inverse_p]
+    for q in range(3, q_max + 1):
         upward.append((1 + phi2 * upward[-2] - (q - 1.5) * upward[-1]) * inverse_p)
     series = _series_orders(p, phi2, f0_zero, f1_zero, q_max)
     nearer = [
@@ -209,6 +211,100 @@ def _sequence_values(
     # jax.vmap about twice as slow.
     orders = jnp.stack(jnp.broadcast_arrays(f0, f1, *higher))[:keep]
     return list(jax.lax.optimization_barrier(orders))
+
+
+def _phi_from_phi2(phi2: jax.Array) -> jax.Array:
+    """Map real phi² = mu * alpha_s to phi on the physical branch (+sqrt or -i*sqrt)."""
+    return jnp.where(
+        phi2 >= 0.0,
+        jnp.sqrt(jnp.maximum(phi2, 0.0)) + 0j,
+        -1j * jnp.sqrt(jnp.maximum(-phi2, 0.0)),
+    )
+
+
+@functools.partial(jax.jit, static_argnames=["q_max"])
+def _shkarofsky_sequence_phi2(
+    psi: jax.Array,
+    phi2: jax.Array,
+    q_max: int,
+) -> list:
+    """Compute F_{q+1/2} for q=0..q_max from real (psi, phi²), differentiating in phi²."""
+    return list(_sequence_phi2(psi, phi2, q_max))
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
+def _sequence_phi2(psi, phi2, q_max: int) -> tuple:
+    phi = _phi_from_phi2(phi2)
+    return tuple(_sequence_values(psi, phi, q_max + 1, keep=q_max + 1))
+
+
+@_sequence_phi2.defjvp
+def _sequence_phi2_jvp(q_max: int, primals, tangents):
+    """Derivatives in (psi, phi²), avoiding sqrt'(0) = inf at alpha_s = 0."""
+    psi, phi2 = primals
+    psi_dot, phi2_dot = tangents
+    orders = _sequence_values(psi, _phi_from_phi2(phi2), q_max + 1)
+    p_dot = 2 * psi * psi_dot
+    safe_phi2 = jnp.where(phi2 == 0, 1.0, phi2)
+    lower = (psi**2 * orders[1] - 1 - 0.5 * orders[0]) / safe_phi2
+    values, values_dot = [], []
+    for q in range(q_max + 1):
+        values.append(orders[q])
+        values_dot.append(
+            (orders[q + 1] - orders[q]) * p_dot + (lower - orders[q]) * phi2_dot
+        )
+        lower = orders[q]
+    return tuple(values), tuple(values_dot)
+
+
+@functools.partial(jax.custom_jvp, nondiff_argnums=(3,))
+def _sequence_dielectric(
+    psi, phi2_0, phi2_s, q_max: int
+) -> tuple[jax.Array, jax.Array]:
+    """Compute F_{3/2}(s=0) and F_{q>=2} for [s=0, *s!=0] in one vectorized call."""
+    phi2 = jnp.concatenate([jnp.atleast_1d(phi2_0), phi2_s])
+    orders = _sequence_values(psi, _phi_from_phi2(phi2), q_max + 1, keep=q_max + 1)
+    return orders[1][0], jnp.stack(orders[2:], axis=1)
+
+
+@_sequence_dielectric.defjvp
+def _sequence_dielectric_jvp(q_max: int, primals, tangents):
+    """JVP excluding F_{1/2} of s != 0 harmonics so alpha_s = 0 cannot poison VJP."""
+    psi, phi2_0, phi2_s = primals
+    psi_dot, phi2_0_dot, phi2_s_dot = tangents
+    phi2 = jnp.concatenate([jnp.atleast_1d(phi2_0), phi2_s])
+    phi2_dot = jnp.concatenate([jnp.atleast_1d(phi2_0_dot), phi2_s_dot])
+    orders = _sequence_values(psi, _phi_from_phi2(phi2), q_max + 1)
+    p_dot = 2 * psi * psi_dot
+    f1_0 = orders[1][0]
+    f1_0_dot = (orders[2][0] - orders[1][0]) * p_dot + (
+        orders[0][0] - orders[1][0]
+    ) * phi2_0_dot
+    f_higher = jnp.stack(orders[2 : q_max + 1], axis=1)
+    f_higher_dot = jnp.stack(
+        [
+            (orders[q + 1] - orders[q]) * p_dot + (orders[q - 1] - orders[q]) * phi2_dot
+            for q in range(2, q_max + 1)
+        ],
+        axis=1,
+    )
+    return (f1_0, f_higher), (f1_0_dot, f_higher_dot)
+
+
+@functools.partial(jax.jit, static_argnames=["q_max"])
+def _shkarofsky_dielectric(
+    z_nonzero: jax.Array,
+    mu: ScalarFloat,
+    n_par: ScalarFloat,
+    w: ScalarFloat,
+    w_c: ScalarFloat,
+    q_max: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute F_{3/2}(s=0) and F_{2+1/2..q_max+1/2} for [0, *z_nonzero] in one call."""
+    psi = jnp.asarray(n_par * jnp.sqrt(mu / 2), jnp.float64)
+    phi2_0 = jnp.asarray(mu * (n_par**2 / 2 - 1.0), jnp.float64)
+    phi2_s = jnp.asarray(mu * (n_par**2 / 2 - (1.0 - z_nonzero * w_c / w)), jnp.float64)
+    return _sequence_dielectric(psi, phi2_0, phi2_s, q_max)
 
 
 def shkarofsky(
@@ -249,12 +345,7 @@ def shkarofsky(
     Returns:
         List of length q_max + 1, where element i is F_{i+1/2}(z), shaped like z.
     """
-    psi = jnp.asarray(n_par * jnp.sqrt(mu / 2), jnp.complex128)
-    alpha_s = jnp.asarray(n_par**2 / 2 - (1 - z * w_c / w), jnp.complex128)
-    # When alpha_s < 0: sqrt(mu*alpha_s) = +i*|phi|, but the correct branch is -i*|phi|.
-    # Using the complex conjugate of the raw sqrt gives the right sign in both cases:
-    #   alpha_s > 0 => sqrt real => conj = sqrt  (unchanged)
-    #   alpha_s < 0 => sqrt = +i*|phi| => conj = -i*|phi|  (correct branch)
-    phi = jnp.conj(jnp.sqrt(jnp.asarray(mu * alpha_s, jnp.complex128)))
+    psi = jnp.asarray(n_par * jnp.sqrt(mu / 2), jnp.float64)
+    phi2 = jnp.asarray(mu * (n_par**2 / 2 - (1 - z * w_c / w)), jnp.float64)
 
-    return _shkarofsky_sequence(psi, phi, q_max)
+    return _shkarofsky_sequence_phi2(psi, phi2, q_max)

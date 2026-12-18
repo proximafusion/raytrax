@@ -90,29 +90,31 @@ def weakly_relativistic_dielectric_tensor(
     lam = (n_perp * w / w_c) ** 2 / mu
     sqrt_lam_mu = n_perp * w / w_c
 
-    # All harmonics s = 0, 1..max_s, -1..-max_s in one call, see shkarofsky().
-    harmonics = jnp.array([0, *range(1, max_s + 1), *range(-1, -max_s - 1, -1)])
-    q_max = max_s + max_k + 3  # because we need up to F_{q+2}
-    F = jnp.stack(
-        shkarofsky.shkarofsky(harmonics, mu=mu, n_par=n_par, w=w, w_c=w_c, q_max=q_max),
-        axis=1,
+    # All harmonics s = 0, 1..max_s, -1..-max_s in one vectorized call, see
+    # shkarofsky(). Only s = 0 uses F_{3/2}; s != 0 only uses q >= 2, keeping
+    # F_{1/2}'s pole at alpha_s = 0 out of the reverse-mode gradient graph.
+    harmonics_nonzero = jnp.array(
+        [*range(1, max_s + 1), *range(-1, -max_s - 1, -1)], dtype=jnp.int32
     )
-    Fq = F[0]
+    q_max = max_s + max_k + 3  # because we need up to F_{q+2}
+    F1_0, F_higher = shkarofsky._shkarofsky_dielectric(
+        harmonics_nonzero, mu=mu, n_par=n_par, w=w, w_c=w_c, q_max=q_max
+    )
+    Fq = F_higher[0]
 
     # D_33 is the only non-zero component since b(0, 0) = 0
-    # Q^+_{0,0}(h=2)
-    q = 1  # s + k + 1 = 0 + 0 + 1
-    Q_h2 = Fq[q + 1] / mu + n_par**2 * (Fq[q + 2] + Fq[q] - 2 * Fq[q + 1])
+    # Q^+_{0,0}(h=2), q = s + k + 1 = 1 (F_{3/2} is F1_0; F_{q>=2} lives at q - 2)
+    Q_h2 = Fq[0] / mu + n_par**2 * (Fq[1] + F1_0 - 2 * Fq[0])
     D = D.at[2, 2].set(mu * a_shkarofsky(0, 0) * Q_h2)
 
     # s = 0, sum over k (same terms as for s > 0 below, but without the -s copy)
     for k in range(1, max_k + 1):
         b_0k_lam = b_shkarofsky(0, k) * lam ** (k - 1)
         a_0k_lam = a_shkarofsky(0, k) * lam ** (k - 1)
-        q = k + 1  # s + k + 1
-        Q_h0 = Fq[q]
-        Q_h1 = (Fq[q] - Fq[q + 1]) * n_par
-        Q_h2 = Fq[q + 1] / mu + (Fq[q + 2] + Fq[q] - 2 * Fq[q + 1]) * n_par**2
+        i = k - 1  # q - 2, with q = s + k + 1 = k + 1
+        Q_h0 = Fq[i]
+        Q_h1 = (Fq[i] - Fq[i + 1]) * n_par
+        Q_h2 = Fq[i + 1] / mu + (Fq[i + 2] + Fq[i] - 2 * Fq[i + 1]) * n_par**2
         # D_11, D_12, D_13 vanish
         # D_22
         D = D.at[1, 1].add(b_0k_lam * Q_h0)
@@ -123,24 +125,24 @@ def weakly_relativistic_dielectric_tensor(
 
     # sum over s > 0, k >= 0
     for s in range(1, max_s + 1):
-        Fq_s = F[s]
-        Fq_minus_s = F[max_s + s]
+        Fq_s = F_higher[s]
+        Fq_minus_s = F_higher[max_s + s]
 
         for k in range(max_k + 1):
             a_sk_lam = a_shkarofsky(s, k) * lam ** (s + k - 1)
             b_sk_lam = b_shkarofsky(s, k) * lam ** (s + k - 1)
 
-            q = s + k + 1
-            Q_h0_s = Fq_s[q]
-            Q_h0_minus_s = Fq_minus_s[q]
-            Q_h1_s = (Fq_s[q] - Fq_s[q + 1]) * n_par
-            Q_h1_minus_s = (Fq_minus_s[q] - Fq_minus_s[q + 1]) * n_par
+            i = s + k - 1  # q - 2, with q = s + k + 1
+            Q_h0_s = Fq_s[i]
+            Q_h0_minus_s = Fq_minus_s[i]
+            Q_h1_s = (Fq_s[i] - Fq_s[i + 1]) * n_par
+            Q_h1_minus_s = (Fq_minus_s[i] - Fq_minus_s[i + 1]) * n_par
             Q_h2_s = (
-                Fq_s[q + 1] / mu + (Fq_s[q + 2] + Fq_s[q] - 2 * Fq_s[q + 1]) * n_par**2
+                Fq_s[i + 1] / mu + (Fq_s[i + 2] + Fq_s[i] - 2 * Fq_s[i + 1]) * n_par**2
             )
             Q_h2_minus_s = (
-                Fq_minus_s[q + 1] / mu
-                + (Fq_minus_s[q + 2] + Fq_minus_s[q] - 2 * Fq_minus_s[q + 1]) * n_par**2
+                Fq_minus_s[i + 1] / mu
+                + (Fq_minus_s[i + 2] + Fq_minus_s[i] - 2 * Fq_minus_s[i + 1]) * n_par**2
             )
             D = D.at[0, 0].add(s**2 * a_sk_lam * (Q_h0_s + Q_h0_minus_s))
             D = D.at[0, 1].add(1j * s * (s + k) * a_sk_lam * (Q_h0_s - Q_h0_minus_s))
