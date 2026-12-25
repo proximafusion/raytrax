@@ -93,12 +93,10 @@ def weakly_relativistic_dielectric_tensor(
     # All harmonics s = 0, 1..max_s, -1..-max_s in one vectorized call, see
     # shkarofsky(). Only s = 0 uses F_{3/2}; s != 0 only uses q >= 2, keeping
     # F_{1/2}'s pole at alpha_s = 0 out of the reverse-mode gradient graph.
-    harmonics_nonzero = jnp.array(
-        [*range(1, max_s + 1), *range(-1, -max_s - 1, -1)], dtype=jnp.int32
-    )
+    harmonics = jnp.array([0, *range(1, max_s + 1), *range(-1, -max_s - 1, -1)])
     q_max = max_s + max_k + 3  # because we need up to F_{q+2}
     F1_0, F_higher = shkarofsky._shkarofsky_dielectric(
-        harmonics_nonzero, mu=mu, n_par=n_par, w=w, w_c=w_c, q_max=q_max
+        harmonics, mu=mu, n_par=n_par, w=w, w_c=w_c, q_max=q_max
     )
     Fq = F_higher[0]
 

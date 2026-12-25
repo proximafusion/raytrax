@@ -257,12 +257,9 @@ def _sequence_phi2_jvp(q_max: int, primals, tangents):
     return tuple(values), tuple(values_dot)
 
 
-@functools.partial(jax.custom_jvp, nondiff_argnums=(3,))
-def _sequence_dielectric(
-    psi, phi2_0, phi2_s, q_max: int
-) -> tuple[jax.Array, jax.Array]:
-    """Compute F_{3/2}(s=0) and F_{q>=2} for [s=0, *s!=0] in one vectorized call."""
-    phi2 = jnp.concatenate([jnp.atleast_1d(phi2_0), phi2_s])
+@functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
+def _sequence_dielectric(psi, phi2, q_max: int) -> tuple[jax.Array, jax.Array]:
+    """Compute F_{3/2} of the first phi² and F_{q>=2} of all in one vectorized call."""
     orders = _sequence_values(psi, _phi_from_phi2(phi2), q_max + 1, keep=q_max + 1)
     return orders[1][0], jnp.stack(orders[2:], axis=1)
 
@@ -270,16 +267,14 @@ def _sequence_dielectric(
 @_sequence_dielectric.defjvp
 def _sequence_dielectric_jvp(q_max: int, primals, tangents):
     """JVP excluding F_{1/2} of s != 0 harmonics so alpha_s = 0 cannot poison VJP."""
-    psi, phi2_0, phi2_s = primals
-    psi_dot, phi2_0_dot, phi2_s_dot = tangents
-    phi2 = jnp.concatenate([jnp.atleast_1d(phi2_0), phi2_s])
-    phi2_dot = jnp.concatenate([jnp.atleast_1d(phi2_0_dot), phi2_s_dot])
+    psi, phi2 = primals
+    psi_dot, phi2_dot = tangents
     orders = _sequence_values(psi, _phi_from_phi2(phi2), q_max + 1)
     p_dot = 2 * psi * psi_dot
     f1_0 = orders[1][0]
     f1_0_dot = (orders[2][0] - orders[1][0]) * p_dot + (
         orders[0][0] - orders[1][0]
-    ) * phi2_0_dot
+    ) * phi2_dot[0]
     f_higher = jnp.stack(orders[2 : q_max + 1], axis=1)
     f_higher_dot = jnp.stack(
         [
@@ -293,18 +288,18 @@ def _sequence_dielectric_jvp(q_max: int, primals, tangents):
 
 @functools.partial(jax.jit, static_argnames=["q_max"])
 def _shkarofsky_dielectric(
-    z_nonzero: jax.Array,
+    z: jax.Array,
     mu: ScalarFloat,
     n_par: ScalarFloat,
     w: ScalarFloat,
     w_c: ScalarFloat,
     q_max: int,
 ) -> tuple[jax.Array, jax.Array]:
-    """Compute F_{3/2}(s=0) and F_{2+1/2..q_max+1/2} for [0, *z_nonzero] in one call."""
-    psi = jnp.asarray(n_par * jnp.sqrt(mu / 2), jnp.float64)
-    phi2_0 = jnp.asarray(mu * (n_par**2 / 2 - 1.0), jnp.float64)
-    phi2_s = jnp.asarray(mu * (n_par**2 / 2 - (1.0 - z_nonzero * w_c / w)), jnp.float64)
-    return _sequence_dielectric(psi, phi2_0, phi2_s, q_max)
+    """Compute F_{3/2}(z[0]) and F_{2+1/2..q_max+1/2}(z) in one call, with z[0] = 0."""
+    # psi is real, but a real dtype makes jax.vmap over the tensor slower.
+    psi = jnp.asarray(n_par * jnp.sqrt(mu / 2), jnp.complex128)
+    phi2 = jnp.asarray(mu * (n_par**2 / 2 - (1 - z * w_c / w)), jnp.float64)
+    return _sequence_dielectric(psi, phi2, q_max)
 
 
 def shkarofsky(
