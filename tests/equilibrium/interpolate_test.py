@@ -173,6 +173,27 @@ def test_cylindrical_grid_nodes_are_exact(torus_wout):
     )
 
 
+def test_field_scale_gradient_with_missing_nodes(torus_wout):
+    """Unused vacuum nodes must not contribute NaNs to the scale derivative."""
+    grid = VmecGridResolution(
+        cylindrical=CylindricalGridResolution(n_r=15, n_z=17, n_phi=6),
+        n_rho=10,
+        n_theta=8,
+    )
+
+    def b_phi(scale):
+        config = MagneticConfiguration.from_vmec_wout(
+            torus_wout, magnetic_field_scale=scale, grid=grid
+        )
+        field = build_magnetic_field_interpolator(config)
+        return field(2.1, 0.3, 0.0)[1]
+
+    value, derivative = jax.value_and_grad(b_phi)(1.2)
+    # The toroidal field of this fixture is 0.7 R before scaling.
+    np.testing.assert_allclose(value, 1.2 * 0.7 * 2.1, rtol=1e-12)
+    np.testing.assert_allclose(derivative, 0.7 * 2.1, rtol=1e-12)
+
+
 def test_unconverged_nodes_keep_best_iterate(torus_wout, monkeypatch):
     """A node whose Newton never reports convergence keeps its best iterate, not NaN."""
     # Zero tolerances turn the Cauchy test into inf/NaN < 1, so every node exhausts
