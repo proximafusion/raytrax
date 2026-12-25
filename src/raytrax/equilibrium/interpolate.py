@@ -9,7 +9,7 @@ to cylindrical coordinates ($r$, $\phi$, $z$).
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import pyvista as pv
@@ -34,6 +34,7 @@ from .fourier import (
     evaluate_rphiz_on_toroidal_grid,
     extrapolate_coefficients,
 )
+from .omas import cylindrical_grid_for_omas_equilibrium, dvolume_drho_omas
 
 
 @dataclass
@@ -176,6 +177,65 @@ class MagneticConfiguration(SafetensorsMixin):
             is_stellarator_symmetric=not equilibrium.lasym,
             rho_1d=rho_1d,
             dvolume_drho=dv_drho,
+        )
+
+    @classmethod
+    def from_omas(
+        cls,
+        ods: Any,
+        time_index: int = 0,
+        magnetic_field_scale: float = 1.0,
+        grid: CylindricalGridResolution | None = None,
+    ) -> "MagneticConfiguration":
+        r"""Create an axisymmetric MagneticConfiguration from an IMAS equilibrium.
+
+        Reads ``equilibrium.time_slice[time_index]`` of an ``omas.ODS``, or of the
+        same structure of nested dicts and lists, such as a loaded OMAS JSON file:
+
+        - ``profiles_2d``: the entry on a rectangular $(R, Z)$ grid
+          (``grid_type.index`` 1) with ``grid.dim1`` ($R$), ``grid.dim2`` ($Z$),
+          ``psi`` and the field components ``b_field_r``, ``b_field_z`` and
+          ``b_field_phi`` or ``b_field_tor``;
+        - ``profiles_1d``: ``psi``, ``rho_tor_norm`` and ``volume``;
+        - ``boundary.outline``: the last closed flux surface.
+
+        Without ``b_field_r`` and ``b_field_z`` the poloidal field is derived from
+        ``psi`` and oriented by ``global_quantities.ip``; without a toroidal field
+        it is ``profiles_1d.f`` / $R$. $\rho$ is ``rho_tor_norm``, so profiles are
+        given as functions of the normalized toroidal flux radius, as for VMEC. It
+        exceeds 1 everywhere outside ``boundary.outline``, including the private
+        flux region below an X-point.
+
+        Args:
+            ods: The OMAS data structure holding the ``equilibrium`` IDS.
+            time_index: Index of the time slice.
+            magnetic_field_scale: Factor to multiply all magnetic field values by.
+            grid: Resolution of the uniform $(R, Z)$ grid that spans the grid of
+                ``profiles_2d``; ``n_phi`` is ignored. Defaults to
+                :class:`CylindricalGridResolution` with its default values.
+
+        Returns:
+            An axisymmetric MagneticConfiguration.
+
+        Raises:
+            ValueError: If an entry it reads is missing or inconsistent with the
+                IMAS conventions.
+        """
+        if grid is None:
+            grid = CylindricalGridResolution()
+        values = cylindrical_grid_for_omas_equilibrium(
+            ods, time_index, grid.n_r, grid.n_z
+        )
+        rho_1d = np.linspace(0.0, 1.0, grid.n_rho_profile)
+        return cls(
+            rphiz=jnp.asarray(values[..., :3]),
+            magnetic_field=jnp.asarray(values[..., 4:] * magnetic_field_scale),
+            rho=jnp.asarray(values[..., 3]),
+            nfp=1,
+            is_stellarator_symmetric=False,
+            rho_1d=jnp.asarray(rho_1d),
+            dvolume_drho=jnp.asarray(dvolume_drho_omas(ods, time_index, rho_1d)),
+            is_axisymmetric=True,
         )
 
     def to_pyvista_grid(self) -> "pv.StructuredGrid":
