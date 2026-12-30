@@ -34,6 +34,11 @@ class Interpolators:
     is_axisymmetric: bool = dataclass_field(default=False, metadata={"static": True})
     """Whether the equilibrium is axisymmetric (tokamak). Stored in pytree aux_data."""
 
+    is_stellarator_symmetric: bool = dataclass_field(
+        default=True, metadata={"static": True}
+    )
+    """Whether 3D interpolators cover the half field period, else the whole one."""
+
 
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
