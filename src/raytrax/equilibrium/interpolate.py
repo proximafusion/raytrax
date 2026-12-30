@@ -198,15 +198,10 @@ class MagneticConfiguration(SafetensorsMixin):
         MAKEGRID, or arrays from anywhere else. The configuration must be
         stellarator symmetric.
 
-        The grid may cover either the fundamental domain $[0, \pi/n_{fp}]$, both
-        ends included, or a whole field period $[0, 2\pi/n_{fp})$ with an even
-        number of planes, as MAKEGRID and HINT store it. A whole field period is
-        reduced to the fundamental domain by averaging each node with its
-        stellarator-mirrored image.
-
         Args:
             r: Uniformly spaced major radius nodes, in m.
-            phi: Uniformly spaced toroidal angle nodes, in rad, starting at 0.
+            phi: Uniformly spaced toroidal angle nodes on the half field period
+                $[0, \pi/n_{fp}]$, both ends included, in rad.
             z: Uniformly spaced vertical nodes, in m, symmetric about $Z = 0$.
             magnetic_field: $(B_R, B_\phi, B_Z)$ at the nodes, in T. It has to be
                 finite everywhere a ray can go, inside the plasma and outside.
@@ -220,44 +215,13 @@ class MagneticConfiguration(SafetensorsMixin):
                 enclosed volume is integrated.
 
         Returns:
-            A MagneticConfiguration on the fundamental domain.
+            A MagneticConfiguration on the half field period.
 
         Raises:
-            ValueError: If an axis is not uniformly spaced or has fewer than 4
-                nodes, `z` is not symmetric about 0, or `phi` covers neither the
-                fundamental domain nor a whole field period.
+            ValueError: If `phi` does not span the half field period.
         """
-        r, phi, z = (np.asarray(axis, dtype=float) for axis in (r, phi, z))
-        for name, axis in (("r", r), ("phi", phi), ("z", z)):
-            if axis.size < 4 or not np.allclose(
-                np.diff(axis), axis[1] - axis[0], rtol=1e-6, atol=0.0
-            ):
-                raise ValueError(
-                    f"The {name} axis must be uniformly spaced with at least 4 nodes."
-                )
-        if not np.allclose(z, -z[::-1], rtol=0.0, atol=1e-6 * np.ptp(z)):
-            raise ValueError("The z axis must be symmetric about z = 0.")
-        magnetic_field = np.asarray(magnetic_field, dtype=float)
-        rho = np.asarray(rho, dtype=float)
-        half_period = np.pi / nfp
-        tolerance = 1e-6 * half_period
-        if abs(phi[0]) > tolerance:
-            raise ValueError("The phi axis must start at 0.")
-        covers_field_period = (
-            phi.size % 2 == 0 and abs(phi[-1] + phi[1] - 2 * half_period) <= tolerance
-        )
-        if covers_field_period:
-            magnetic_field = _fundamental_domain_from_field_period(
-                magnetic_field, np.array([-1.0, 1.0, 1.0])
-            )
-            rho = _fundamental_domain_from_field_period(rho[..., None], np.ones(1))
-            rho = rho[..., 0]
-            phi = phi[: phi.size // 2 + 1]
-        elif abs(phi[-1] - half_period) > tolerance:
-            raise ValueError(
-                "The phi axis must cover either [0, pi/nfp] with both ends or "
-                "[0, 2 pi/nfp) with an even number of planes."
-            )
+        if not np.allclose([phi[0], phi[-1]], [0.0, np.pi / nfp], atol=1e-6):
+            raise ValueError("The phi axis must span [0, pi/nfp].")
         rphiz = jnp.stack(
             jnp.meshgrid(*map(jnp.asarray, (r, phi, z)), indexing="ij"), axis=-1
         )
@@ -398,26 +362,6 @@ def _trapezoid_weights(axis: jax.Array) -> jax.Array:
     """Trapezoidal quadrature weights on a uniformly spaced axis."""
     weights = jnp.full(axis.shape, axis[1] - axis[0])
     return weights.at[0].multiply(0.5).at[-1].multiply(0.5)
-
-
-def _fundamental_domain_from_field_period(
-    f: np.ndarray, mirror_sign: np.ndarray
-) -> np.ndarray:
-    """Reduce values on a whole field period [0, 2 pi/nfp) to [0, pi/nfp].
-
-    Each node is averaged with its stellarator-mirrored image (-phi, -Z), at which
-    the components of `f` change sign by `mirror_sign`.
-
-    Args:
-        f: Values of shape (n_r, n_phi, n_z, n_components), n_phi even.
-        mirror_sign: Sign of each component at the mirrored point.
-
-    Returns:
-        Values of shape (n_r, n_phi // 2 + 1, n_z, n_components).
-    """
-    n_phi = f.shape[1]
-    mirrored = f[:, (-np.arange(n_phi)) % n_phi, ::-1] * mirror_sign
-    return (0.5 * (f + mirrored))[:, : n_phi // 2 + 1]
 
 
 @jt.jaxtyped(typechecker=typechecker)

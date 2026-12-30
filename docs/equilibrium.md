@@ -69,7 +69,7 @@ Codes that solve for the field on a cylindrical grid, such as HINT, and vacuum f
 ```python
 mag_conf = raytrax.MagneticConfiguration.from_cylindrical_grid(
     r=r,  # uniformly spaced R nodes
-    phi=phi,  # [0, pi/nfp] with both ends, or [0, 2 pi/nfp) as MAKEGRID stores it
+    phi=phi,  # [0, pi/nfp], both ends included
     z=z,  # uniformly spaced, symmetric about Z = 0
     magnetic_field=b_rphiz,  # (n_r, n_phi, n_z, 3): B_R, B_phi, B_Z in T
     rho=rho,  # (n_r, n_phi, n_z), NaN where there is no flux label

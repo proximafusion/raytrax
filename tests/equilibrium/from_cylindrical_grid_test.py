@@ -85,19 +85,32 @@ def mgrid_axes_and_field():
             [np.asarray(f[name][...]) for name in ("br_001", "bp_001", "bz_001")],
             axis=-1,
         ).transpose(2, 0, 1, 3)
-    return r, phi, z, field
+    # The half field period, which is what a symmetric configuration needs.
+    half = n_phi // 2 + 1
+    return r, phi[:half], z, field[:, :half]
 
 
-def test_vacuum_mgrid_matches_vmec(mgrid_axes_and_field, tmp_path):
+def test_vacuum_mgrid_matches_vmec(mgrid_axes_and_field):
     """The coil field on the MAKEGRID grid equals the field that the VMEC import
     finds by coordinate inversion of the vacuum equilibrium in the same coils."""
     r, phi, z, field = mgrid_axes_and_field
-    wout_path = tmp_path / "wout_w7x_vacuum.nc"
-    wout_path.write_bytes(
-        gzip.decompress((_DATA_DIR / "wout_w7x_vacuum.nc.gz").read_bytes())
+    vmec_input = vmecpp.VmecInput.from_file(
+        Path(w7x.__file__).parent.parent / "equilibrium" / "data" / "w7x.json"
     )
+    # Free boundary: the bundled boundary is that of the finite-beta plasma, which
+    # is no flux surface of the vacuum field.
+    vmec_input.lfreeb = True
+    vmec_input.mgrid_file = str(_DATA_DIR / "w7x_vacuum_mgrid.nc")
+    vmec_input.extcur = np.array([1.0])
+    vmec_input.phiedge = _PHIEDGE
+    vmec_input.pres_scale = 0.0
+    vmec_input.curtor = 0.0
+    vmec_input.ns_array = np.array([13, 25])
+    vmec_input.ftol_array = np.array([1e-10, 1e-10])
+    vmec_input.niter_array = np.array([5000, 20000])
+    vmec_input.nvacskip = 6
     reference = MagneticConfiguration.from_vmec_wout(
-        vmecpp.VmecWOut.from_wout_file(wout_path)
+        vmecpp.run(vmec_input, verbose=False).wout
     )
 
     gridded = MagneticConfiguration.from_cylindrical_grid(
@@ -129,14 +142,15 @@ def _read_hint_snapshot(path: Path):
     r = np.linspace(r_min, r_max, n_r)
     phi = np.arange(n_phi) * 2 * np.pi / nfp / n_phi
     z = np.linspace(z_min, z_max, n_z)
-    return r, phi, z, field, pressure, int(nfp)
+    half = n_phi // 2 + 1
+    return r, phi[:half], z, field[:, :half], pressure[:, :half], int(nfp)
 
 
 def _toroidal_flux_label(r, z, b_phi, pressure):
     """HINT gives no flux coordinates, but its pressure labels the flux surfaces:
     rho is the root of the toroidal flux inside each pressure contour, normalised to
     that of the VMEC boundary. NaN below the lowest contour."""
-    plane = pressure.shape[1] // 2
+    plane = -1
     levels = np.linspace(0.01, 1.0, 100) * pressure.max()
     inside = pressure[:, plane] >= levels[:, None, None]
     flux = np.abs(np.sum(inside * b_phi[:, plane], axis=(1, 2)))
@@ -207,44 +221,6 @@ def test_volume_of_a_torus():
     )
     total = jnp.trapezoid(configuration.dvolume_drho, configuration.rho_1d)
     np.testing.assert_allclose(total, 2 * np.pi**2 * 3.0, rtol=5e-3, atol=0)
-
-
-def test_a_field_period_reduces_to_the_fundamental_domain():
-    """A whole field period gives the same configuration as its fundamental domain,
-    and the average with the mirror image removes an asymmetric perturbation."""
-    nfp = 5
-    n_phi = 10
-    period = np.linspace(0, 2 * np.pi / nfp, n_phi, endpoint=False)
-    r, z, magnetic_field, rho = _torus_on_grid(period, nfp)
-    perturbation = 1e-3 * np.random.default_rng(0).standard_normal(magnetic_field.shape)
-    half = slice(0, n_phi // 2 + 1)
-
-    from_period = MagneticConfiguration.from_cylindrical_grid(
-        r=r,
-        phi=period,
-        z=z,
-        magnetic_field=magnetic_field + perturbation,
-        rho=rho,
-        nfp=nfp,
-    )
-    from_half = MagneticConfiguration.from_cylindrical_grid(
-        r=r,
-        phi=period[half],
-        z=z,
-        magnetic_field=magnetic_field[:, half],
-        rho=rho[:, half],
-        nfp=nfp,
-    )
-
-    np.testing.assert_allclose(from_period.rphiz, from_half.rphiz, rtol=0, atol=1e-6)
-    np.testing.assert_allclose(
-        from_period.magnetic_field, from_half.magnetic_field, rtol=0, atol=5e-3
-    )
-    np.testing.assert_allclose(
-        from_period.dvolume_drho, from_half.dvolume_drho, rtol=0, atol=1e-4
-    )
-    b_r_plane = np.asarray(from_period.magnetic_field[:, 0, :, 0])
-    np.testing.assert_allclose(b_r_plane, -b_r_plane[:, ::-1], rtol=0, atol=1e-7)
 
 
 def test_gridded_vmec_import_traces_identically(w7x_magnetic_configuration):

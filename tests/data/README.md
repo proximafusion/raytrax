@@ -13,6 +13,3 @@ R in [4.4, 6.6] m and Z in [-1.2, 1.2] m, 36 planes per field period (nfp = 5).
   velocity zeroed to save space. It was
   started from the free-boundary VMEC++ equilibrium of `w7x.json` in that coil field,
   with `phiedge = -1.847` Wb, on-axis beta 7.3 %, 80 outer steps.
-- `wout_w7x_vacuum.nc.gz`: free-boundary VMEC++ equilibrium of `w7x.json` in
-  `w7x_vacuum_mgrid.nc` with `extcur = [1.0]`, `phiedge = -1.847` Wb, zero pressure and
-  current, `ns_array = [13, 25]`.
