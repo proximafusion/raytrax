@@ -195,14 +195,18 @@ class MagneticConfiguration(SafetensorsMixin):
 
         Use this for any source that provides $\boldsymbol{B}$ on a grid rather
         than as a Fourier series: a 3D MHD code such as HINT, a vacuum field from
-        MAKEGRID, or arrays from anywhere else. The configuration must be
-        stellarator symmetric.
+        MAKEGRID, or arrays from anywhere else.
+
+        The `phi` axis determines the symmetry. On the half field period
+        $[0, \pi/n_{fp}]$, both ends included, the configuration is taken to be
+        stellarator symmetric. On the whole field period $[0, 2\pi/n_{fp})$, the
+        end excluded, as MAKEGRID and HINT store it, no symmetry is assumed.
 
         Args:
             r: Uniformly spaced major radius nodes, in m.
-            phi: Uniformly spaced toroidal angle nodes on the half field period
-                $[0, \pi/n_{fp}]$, both ends included, in rad.
-            z: Uniformly spaced vertical nodes, in m, symmetric about $Z = 0$.
+            phi: Uniformly spaced toroidal angle nodes, in rad, starting at 0.
+            z: Uniformly spaced vertical nodes, in m, symmetric about $Z = 0$ for a
+                half field period.
             magnetic_field: $(B_R, B_\phi, B_Z)$ at the nodes, in T. It has to be
                 finite everywhere a ray can go, inside the plasma and outside.
             rho: Normalized effective minor radius at the nodes, 1 on the last closed
@@ -215,13 +219,18 @@ class MagneticConfiguration(SafetensorsMixin):
                 enclosed volume is integrated.
 
         Returns:
-            A MagneticConfiguration on the half field period.
+            A MagneticConfiguration on the given grid.
 
         Raises:
-            ValueError: If `phi` does not span the half field period.
+            ValueError: If `phi` spans neither the half nor the whole field period.
         """
-        if not np.allclose([phi[0], phi[-1]], [0.0, np.pi / nfp], atol=1e-6):
-            raise ValueError("The phi axis must span [0, pi/nfp].")
+        period = 2 * np.pi / nfp
+        symmetric = np.allclose([phi[0], phi[-1]], [0.0, period / 2], atol=1e-6)
+        whole_period_end = phi[-1] + phi[1] - phi[0]
+        if not symmetric and not np.allclose(
+            [phi[0], whole_period_end], [0.0, period], atol=1e-6
+        ):
+            raise ValueError("The phi axis must span [0, pi/nfp] or [0, 2 pi/nfp).")
         rphiz = jnp.stack(
             jnp.meshgrid(*map(jnp.asarray, (r, phi, z)), indexing="ij"), axis=-1
         )
@@ -232,7 +241,7 @@ class MagneticConfiguration(SafetensorsMixin):
             magnetic_field=jnp.asarray(magnetic_field),
             rho=jnp.asarray(rho),
             nfp=nfp,
-            is_stellarator_symmetric=True,
+            is_stellarator_symmetric=symmetric,
             rho_1d=rho_1d,
             dvolume_drho=jnp.zeros_like(rho_1d),
         )
@@ -279,14 +288,14 @@ def _volume_derivative_on_grid(
     rho_1d: jt.Float[jax.Array, " nrho_1d"],
     oversampling: int,
 ) -> jt.Float[jax.Array, " nrho_1d"]:
-    r"""$dV/d\rho$ of a stellarator-symmetric configuration from its gridded $\rho$.
+    r"""$dV/d\rho$ of a stellarator configuration from its gridded $\rho$.
 
     $\rho$ is interpolated as the ray tracer does on a grid `oversampling` times
     finer in $R$ and $Z$, so that the deposited power is divided by the volume the
     tracer sees.
 
     Args:
-        magnetic_configuration: Configuration on the fundamental domain.
+        magnetic_configuration: Configuration on a half or whole field period.
         rho_1d: Radial grid from 0 to 1.
         oversampling: Refinement of the integration grid in $R$ and $Z$.
 
@@ -303,9 +312,15 @@ def _volume_derivative_on_grid(
         rphiz[0, 0, 0, 2], rphiz[0, 0, -1, 2], oversampling * (n_z - 1) + 1
     )
     r_mesh, z_mesh = jnp.meshgrid(r, z, indexing="ij")
-    # The fundamental domain is 1/(2 nfp) of the torus.
     area = r_mesh * _trapezoid_weights(r)[:, None] * _trapezoid_weights(z)
-    area = area * 2 * magnetic_configuration.nfp
+    phi = rphiz[0, :, 0, 1]
+    if magnetic_configuration.is_stellarator_symmetric:
+        phi_weights = _trapezoid_weights(phi)
+        n_domains = 2 * magnetic_configuration.nfp
+    else:
+        phi_weights = jnp.full(phi.shape, phi[1] - phi[0])
+        n_domains = magnetic_configuration.nfp
+    area = area * n_domains
 
     def plane(phi_and_weight: tuple[jax.Array, jax.Array]) -> jax.Array:
         phi, phi_weight = phi_and_weight
@@ -323,8 +338,7 @@ def _volume_derivative_on_grid(
             area.ravel(),
         )
 
-    phi = rphiz[0, :, 0, 1]
-    return jnp.sum(jax.lax.map(plane, (phi, _trapezoid_weights(phi))), axis=0)
+    return jnp.sum(jax.lax.map(plane, (phi, phi_weights)), axis=0)
 
 
 def _largest_step(f: jax.Array, axis: int) -> jax.Array:
@@ -1004,8 +1018,8 @@ def build_magnetic_field_interpolator(
     """Build a magnetic field interpolator from the magnetic configuration.
 
     For stellarators, interpolates (B_R, B_phi, B_Z) in cylindrical coordinates
-    (R, phi, Z) on the fundamental domain [0, pi/nfp]. For axisymmetric
-    equilibria, interpolates (B_R, B_phi, B_Z) as a function of (R, Z).
+    (R, phi, Z) on the half field period if the configuration is stellarator
+    symmetric, else on the whole one. For axisymmetric equilibria, interpolates (B_R, B_phi, B_Z) as a function of (R, Z).
     """
     # Stellarator symmetry: B_R(-phi, -Z) = -B_R(phi, Z), B_phi and B_Z are even.
     return _build_grid_interpolator(
@@ -1022,7 +1036,7 @@ def build_rho_interpolator(
     """Build rho interpolator for the given magnetic configuration.
 
     For stellarators, interpolates rho in cylindrical coordinates (R, phi, Z) on
-    the fundamental domain [0, pi/nfp]. For axisymmetric equilibria, interpolates
+    the half or whole field period. For axisymmetric equilibria, interpolates
     rho as a function of (R, Z). The interpolant is that of rho^2, which is smooth
     through the magnetic axis.
     """
@@ -1053,8 +1067,16 @@ def _build_grid_interpolator(
             square=square,
         )
     if not magnetic_configuration.is_stellarator_symmetric:
-        raise NotImplementedError(
-            "Non stellarator-symmetric equilibria not yet supported"
+        # Wrap the neighbouring planes around the field period, so that the stencil
+        # is periodic for every phi in [0, 2 pi/nfp).
+        step = jnp.array([0.0, rphiz[0, 1, 0, 1] - rphiz[0, 0, 0, 1], 0.0])
+        return GridInterpolator(
+            lower=rphiz[0, 0, 0] - step,
+            upper=rphiz[-1, -1, -1] + 2 * step,
+            f=jnp.concatenate([f[:, -1:], f, f[:, :2]], axis=1),
+            mirror_sign=mirror_sign,
+            fill=fill,
+            square=square,
         )
     return GridInterpolator(
         lower=rphiz[0, 0, 0],

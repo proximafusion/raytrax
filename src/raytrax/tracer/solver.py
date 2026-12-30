@@ -100,9 +100,14 @@ def _eval_magnetic_field(
     if interpolators.is_axisymmetric:
         B_cyl = interpolators.magnetic_field(r, z)
     else:
-        phi_mapped, z_query, in_second_half = _map_to_fundamental_domain(phi, z, nfp)
-        B_cyl = interpolators.magnetic_field(r, phi_mapped, z_query)
-        B_cyl = _apply_B_stellarator_symmetry(B_cyl, in_second_half)
+        if interpolators.is_stellarator_symmetric:
+            phi_mapped, z_query, in_second_half = _map_to_fundamental_domain(
+                phi, z, nfp
+            )
+            B_cyl = interpolators.magnetic_field(r, phi_mapped, z_query)
+            B_cyl = _apply_B_stellarator_symmetry(B_cyl, in_second_half)
+        else:
+            B_cyl = interpolators.magnetic_field(r, phi % (2.0 * jnp.pi / nfp), z)
     return _cylindrical_to_cartesian_B(B_cyl, phi)
 
 
@@ -117,6 +122,8 @@ def _eval_rho(
     if interpolators.is_axisymmetric:
         return interpolators.rho(r, z)
     phi = jnp.arctan2(position[1], position[0])
+    if not interpolators.is_stellarator_symmetric:
+        return interpolators.rho(r, phi % (2.0 * jnp.pi / nfp), z)
     phi_mapped, z_query, _ = _map_to_fundamental_domain(phi, z, nfp)
     return interpolators.rho(r, phi_mapped, z_query)
 

@@ -21,6 +21,9 @@ from raytrax.equilibrium.interpolate import (
     build_rho_interpolator,
 )
 from raytrax.examples import w7x
+from raytrax.plot import plot2d
+from raytrax.tracer import solver
+from raytrax.tracer.buffers import Interpolators
 
 _DATA_DIR = Path(__file__).parent.parent / "data"
 _PHIEDGE = -1.847
@@ -246,3 +249,127 @@ def test_gridded_vmec_import_traces_identically(w7x_magnetic_configuration):
         atol=0,
     )
     _assert_same_deposition(gridded, reference, rho_atol=5e-3)
+
+
+def _field_and_rho_at(configuration: MagneticConfiguration, position: np.ndarray):
+    """Cartesian B and rho at Cartesian positions, as the tracer evaluates them."""
+    interpolators = Interpolators(
+        magnetic_field=build_magnetic_field_interpolator(configuration),
+        rho=build_rho_interpolator(configuration),
+        electron_density=None,
+        electron_temperature=None,
+        is_stellarator_symmetric=configuration.is_stellarator_symmetric,
+    )
+    field = jax.vmap(
+        lambda x: solver._eval_magnetic_field(x, interpolators, configuration.nfp)
+    )(position)
+    rho = jax.vmap(lambda x: solver._eval_rho(x, interpolators, configuration.nfp))(
+        position
+    )
+    return np.asarray(field), np.asarray(rho)
+
+
+def _points_around_the_torus():
+    """Points inside the torus of `_torus_on_grid` at all toroidal angles."""
+    rng = np.random.default_rng(0)
+    r = rng.uniform(2.4, 3.6, 200)
+    phi = rng.uniform(-np.pi, np.pi, 200)
+    z = rng.uniform(-0.6, 0.6, 200)
+    return r, phi, z, np.stack([r * np.cos(phi), r * np.sin(phi), z], axis=-1)
+
+
+def test_a_symmetric_field_on_the_whole_period_equals_the_half_period():
+    nfp = 5
+    period = np.linspace(0, 2 * np.pi / nfp, 16, endpoint=False)
+    r, z, magnetic_field, rho = _torus_on_grid(period, nfp)
+    half = slice(0, 9)
+
+    whole = MagneticConfiguration.from_cylindrical_grid(
+        r=r, phi=period, z=z, magnetic_field=magnetic_field, rho=rho, nfp=nfp
+    )
+    symmetric = MagneticConfiguration.from_cylindrical_grid(
+        r=r,
+        phi=period[half],
+        z=z,
+        magnetic_field=magnetic_field[:, half],
+        rho=rho[:, half],
+        nfp=nfp,
+    )
+
+    *_, position = _points_around_the_torus()
+    for actual, expected in zip(
+        _field_and_rho_at(whole, position), _field_and_rho_at(symmetric, position)
+    ):
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(
+        whole.dvolume_drho, symmetric.dvolume_drho, rtol=0, atol=1e-3
+    )
+    # The cold O1 resonance of 70 GHz lies on the magnetic axis. The beam crosses
+    # it at an angle, so that the ray passes through several phi planes.
+    rho_1d = np.linspace(0, 1, 45)
+    profiles = RadialProfiles(
+        rho=jnp.array(rho_1d),
+        electron_density=jnp.array(0.3 * (1 - rho_1d**2)),
+        electron_temperature=jnp.array(3.0 * (1 - rho_1d**2)),
+    )
+    beam = Beam(
+        position=jnp.array([4.2, 0.0, 0.1]),
+        direction=jnp.array([-1.0, 0.3, 0.0]) / np.linalg.norm([1.0, 0.3]),
+        frequency=jnp.array(70e9),
+        mode="O",
+        power=1e6,
+    )
+    actual = trace(whole, profiles, beam)
+    expected = trace(symmetric, profiles, beam)
+    assert expected.absorbed_power_fraction > 0.1
+    np.testing.assert_allclose(
+        actual.absorbed_power_fraction,
+        expected.absorbed_power_fraction,
+        rtol=0,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        actual.deposition_rho_mean, expected.deposition_rho_mean, rtol=0, atol=1e-4
+    )
+
+
+def test_an_asymmetric_field_is_not_mirrored():
+    """B_R = 0.1 cos(nfp phi) and surfaces displaced by 0.1 sin(nfp phi) in Z both
+    break stellarator symmetry."""
+    nfp = 5
+    phi = np.linspace(0, 2 * np.pi / nfp, 32, endpoint=False)
+    r, z, _, _ = _torus_on_grid(phi, nfp)
+    r_3d, phi_3d, z_3d = np.meshgrid(r, phi, z, indexing="ij")
+    magnetic_field = np.stack(
+        [0.1 * np.cos(nfp * phi_3d), 2.5 * 3.0 / r_3d, 0.0 * r_3d], axis=-1
+    )
+    rho = np.hypot(r_3d - 3.0, z_3d - 0.1 * np.sin(nfp * phi_3d))
+
+    configuration = MagneticConfiguration.from_cylindrical_grid(
+        r=r, phi=phi, z=z, magnetic_field=magnetic_field, rho=rho, nfp=nfp
+    )
+
+    r_p, phi_p, z_p, position = _points_around_the_torus()
+    field, rho_p = _field_and_rho_at(configuration, position)
+    b_r = field[:, 0] * np.cos(phi_p) + field[:, 1] * np.sin(phi_p)
+    np.testing.assert_allclose(b_r, 0.1 * np.cos(nfp * phi_p), rtol=0, atol=5e-4)
+    expected_rho = np.hypot(r_p - 3.0, z_p - 0.1 * np.sin(nfp * phi_p))
+    np.testing.assert_allclose(rho_p, expected_rho, rtol=0, atol=2e-3)
+    # Displacing the surfaces vertically leaves the volume inside them unchanged.
+    inner = (configuration.rho_1d > 0.1) & (configuration.rho_1d < 1.0)
+    np.testing.assert_allclose(
+        configuration.dvolume_drho[inner],
+        4 * np.pi**2 * 3.0 * configuration.rho_1d[inner],
+        rtol=2e-2,
+        atol=0,
+    )
+    # A plane in the last cell before the period, which wraps around to phi = 0.
+    phi_slice = 0.99 * 2 * np.pi / nfp
+    rz = plot2d.interpolate_rz_slice(configuration, phi_slice, n_r=50, n_z=50)
+    inside = np.isfinite(rz.rho)
+    np.testing.assert_allclose(
+        rz.rho[inside],
+        np.hypot(rz.R - 3.0, rz.Z - 0.1 * np.sin(nfp * phi_slice))[inside],
+        rtol=0,
+        atol=2e-2,
+    )

@@ -69,7 +69,7 @@ Codes that solve for the field on a cylindrical grid, such as HINT, and vacuum f
 ```python
 mag_conf = raytrax.MagneticConfiguration.from_cylindrical_grid(
     r=r,  # uniformly spaced R nodes
-    phi=phi,  # [0, pi/nfp], both ends included
+    phi=phi,  # [0, pi/nfp] or [0, 2 pi/nfp), see below
     z=z,  # uniformly spaced, symmetric about Z = 0
     magnetic_field=b_rphiz,  # (n_r, n_phi, n_z, 3): B_R, B_phi, B_Z in T
     rho=rho,  # (n_r, n_phi, n_z), NaN where there is no flux label
@@ -77,4 +77,4 @@ mag_conf = raytrax.MagneticConfiguration.from_cylindrical_grid(
 )
 ```
 
-The configuration must be stellarator symmetric. $\rho$ has to be supplied: a field on a grid carries no flux coordinates. For an MHD code it can come from any flux label, e.g. the toroidal flux enclosed by the pressure contours in HINT; for a vacuum field, from the flux surfaces of a VMEC equilibrium in that field.
+With `phi` on the half field period $[0, \pi/n_{fp}]$ the configuration is taken to be stellarator symmetric; on the whole field period $[0, 2\pi/n_{fp})$ no symmetry is assumed. $\rho$ has to be supplied: a field on a grid carries no flux coordinates. For an MHD code it can come from any flux label, e.g. the toroidal flux enclosed by the pressure contours in HINT; for a vacuum field, from the flux surfaces of a VMEC equilibrium in that field.

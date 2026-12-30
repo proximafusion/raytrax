@@ -233,6 +233,7 @@ def _run_trace(
             radial_profiles
         ),
         is_axisymmetric=magnetic_configuration.is_axisymmetric,
+        is_stellarator_symmetric=magnetic_configuration.is_stellarator_symmetric,
     )
     launch_hamiltonian = _hamiltonian_scale(
         jnp.concatenate([position, refractive_index]),
