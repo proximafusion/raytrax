@@ -24,41 +24,48 @@ from raytrax.examples import w7x
 from raytrax.plot import plot2d
 from raytrax.tracer import solver
 from raytrax.tracer.buffers import Interpolators
+from tests import ray_paths
 
 _DATA_DIR = Path(__file__).parent.parent / "data"
 _PHIEDGE = -1.847
 """Toroidal flux of `get_w7x_equilibrium`, in Wb."""
+_PATH_BOUNDS = {
+    "length": 1e-6,
+    "position": 5e-6,
+    "B": 2e-5,
+    "rho": 2e-5,
+    "optical_depth": 5e-4,
+}
+"""Largest differences of two rays through the same fields: m, m, T, 1, 1."""
 
 
-def _trace(configuration: MagneticConfiguration, theta_tor_deg: float):
+def _assert_same_path(
+    actual, expected, position, direction, frequency, mode, peak_density, peak_te
+):
+    """The beam takes the same path through both configurations, with the same B,
+    rho and optical depth along it."""
     rho = np.linspace(0, 1, 45)
     profiles = RadialProfiles(
         rho=jnp.array(rho),
-        electron_density=jnp.array(0.75 * (1 - rho**2)),
-        electron_temperature=jnp.array(3.0 * (1 - rho**2)),
+        electron_density=jnp.array(peak_density * (1 - rho**2)),
+        electron_temperature=jnp.array(peak_te * (1 - rho**2)),
     )
     beam = Beam(
-        position=jnp.array(w7x.PortA.D1.cartesian),
-        direction=jnp.array(
-            w7x.w7x_aiming_angles_to_direction(0.0, theta_tor_deg, 0.094)
-        ),
-        frequency=jnp.array(140e9),
-        mode="X",
+        position=jnp.array(position),
+        direction=jnp.array(direction) / np.linalg.norm(direction),
+        frequency=jnp.array(frequency),
+        mode=mode,
         power=1e6,
     )
-    return trace(configuration, profiles, beam)
-
-
-def _assert_same_deposition(actual: MagneticConfiguration, expected, rho_atol):
-    for theta_tor_deg in (0.0, 15.0):
-        a = _trace(actual, theta_tor_deg)
-        e = _trace(expected, theta_tor_deg)
-        np.testing.assert_allclose(
-            a.absorbed_power_fraction, e.absorbed_power_fraction, rtol=0, atol=1e-2
-        )
-        np.testing.assert_allclose(
-            a.deposition_rho_mean, e.deposition_rho_mean, rtol=0, atol=rho_atol
-        )
+    results = [
+        trace(configuration, profiles, beam, ray_paths.FINE_STEPS)
+        for configuration in (actual, expected)
+    ]
+    # Partly absorbed, so that the optical depth is tested along the whole ray.
+    assert 0.1 < results[1].absorbed_power_fraction < 0.999
+    differences = ray_paths.path_differences(*results)
+    for name, difference in differences.items():
+        assert difference < _PATH_BOUNDS[name], (name, difference)
 
 
 def _field_error_inside(
@@ -126,8 +133,8 @@ def test_vacuum_mgrid_matches_vmec(mgrid_axes_and_field):
     )
 
     error = _field_error_inside(gridded, reference, rho_max=1.0)
-    assert error.mean() < 1e-3
-    assert error.max() < 1e-2
+    assert error.mean() < 7e-4
+    assert error.max() < 5e-3
 
 
 def _read_hint_snapshot(path: Path):
@@ -180,15 +187,23 @@ def test_hint_matches_vmec(w7x_magnetic_configuration, tmp_path):
         nfp=nfp,
     )
 
+    # At its nodes the configuration holds the values of the file.
+    r_3d, phi_3d, z_3d = np.meshgrid(r, phi, z, indexing="ij")
+    at_nodes = jax.vmap(build_magnetic_field_interpolator(gridded))(
+        r_3d.ravel(), phi_3d.ravel(), z_3d.ravel()
+    )
+    np.testing.assert_allclose(at_nodes, field.reshape(-1, 3), rtol=0, atol=1e-12)
+
     reference = w7x_magnetic_configuration
     error = _field_error_inside(gridded, reference, rho_max=0.9)
-    assert error.max() < 3e-2
+    assert error.mean() < 1.1e-2
+    assert error.max() < 2.6e-2
     core = np.asarray(reference.rho) < 0.9
     rho = jax.vmap(build_rho_interpolator(gridded))(
         *np.asarray(reference.rphiz)[core].T
     )
     # HINT's surfaces sit a few cm inboard of VMEC's.
-    np.testing.assert_allclose(rho, np.asarray(reference.rho)[core], rtol=0, atol=0.25)
+    np.testing.assert_allclose(rho, np.asarray(reference.rho)[core], rtol=0, atol=0.21)
 
 
 def _torus_on_grid(phi: np.ndarray, nfp: int):
@@ -219,11 +234,11 @@ def test_volume_of_a_torus():
     np.testing.assert_allclose(
         configuration.dvolume_drho[inner],
         4 * np.pi**2 * 3.0 * configuration.rho_1d[inner],
-        rtol=2e-2,
+        rtol=1.2e-2,
         atol=0,
     )
     total = jnp.trapezoid(configuration.dvolume_drho, configuration.rho_1d)
-    np.testing.assert_allclose(total, 2 * np.pi**2 * 3.0, rtol=5e-3, atol=0)
+    np.testing.assert_allclose(total, 2 * np.pi**2 * 3.0, rtol=2e-4, atol=0)
 
 
 def test_gridded_vmec_import_traces_identically(w7x_magnetic_configuration):
@@ -245,10 +260,20 @@ def test_gridded_vmec_import_traces_identically(w7x_magnetic_configuration):
     np.testing.assert_allclose(
         gridded.dvolume_drho[inner],
         reference.dvolume_drho[inner],
-        rtol=3e-2,
+        rtol=2.5e-3,
         atol=0,
     )
-    _assert_same_deposition(gridded, reference, rho_atol=5e-3)
+    for theta_tor_deg in (0.0, 15.0):
+        _assert_same_path(
+            gridded,
+            reference,
+            position=w7x.PortA.D1.cartesian,
+            direction=w7x.w7x_aiming_angles_to_direction(0.0, theta_tor_deg, 0.094),
+            frequency=140e9,
+            mode="O",
+            peak_density=0.75,
+            peak_te=5.0,
+        )
 
 
 def _field_and_rho_at(configuration: MagneticConfiguration, position: np.ndarray):
@@ -300,36 +325,21 @@ def test_a_symmetric_field_on_the_whole_period_equals_the_half_period():
     for actual, expected in zip(
         _field_and_rho_at(whole, position), _field_and_rho_at(symmetric, position)
     ):
-        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-12)
     np.testing.assert_allclose(
-        whole.dvolume_drho, symmetric.dvolume_drho, rtol=0, atol=1e-3
+        whole.dvolume_drho, symmetric.dvolume_drho, rtol=0, atol=1e-10
     )
     # The cold O1 resonance of 70 GHz lies on the magnetic axis. The beam crosses
     # it at an angle, so that the ray passes through several phi planes.
-    rho_1d = np.linspace(0, 1, 45)
-    profiles = RadialProfiles(
-        rho=jnp.array(rho_1d),
-        electron_density=jnp.array(0.3 * (1 - rho_1d**2)),
-        electron_temperature=jnp.array(3.0 * (1 - rho_1d**2)),
-    )
-    beam = Beam(
-        position=jnp.array([4.2, 0.0, 0.1]),
-        direction=jnp.array([-1.0, 0.3, 0.0]) / np.linalg.norm([1.0, 0.3]),
-        frequency=jnp.array(70e9),
+    _assert_same_path(
+        whole,
+        symmetric,
+        position=[4.2, 0.0, 0.1],
+        direction=[-1.0, 0.3, 0.0],
+        frequency=70e9,
         mode="O",
-        power=1e6,
-    )
-    actual = trace(whole, profiles, beam)
-    expected = trace(symmetric, profiles, beam)
-    assert expected.absorbed_power_fraction > 0.1
-    np.testing.assert_allclose(
-        actual.absorbed_power_fraction,
-        expected.absorbed_power_fraction,
-        rtol=0,
-        atol=1e-5,
-    )
-    np.testing.assert_allclose(
-        actual.deposition_rho_mean, expected.deposition_rho_mean, rtol=0, atol=1e-4
+        peak_density=0.3,
+        peak_te=1.0,
     )
 
 
@@ -352,15 +362,15 @@ def test_an_asymmetric_field_is_not_mirrored():
     r_p, phi_p, z_p, position = _points_around_the_torus()
     field, rho_p = _field_and_rho_at(configuration, position)
     b_r = field[:, 0] * np.cos(phi_p) + field[:, 1] * np.sin(phi_p)
-    np.testing.assert_allclose(b_r, 0.1 * np.cos(nfp * phi_p), rtol=0, atol=5e-4)
+    np.testing.assert_allclose(b_r, 0.1 * np.cos(nfp * phi_p), rtol=0, atol=3e-5)
     expected_rho = np.hypot(r_p - 3.0, z_p - 0.1 * np.sin(nfp * phi_p))
-    np.testing.assert_allclose(rho_p, expected_rho, rtol=0, atol=2e-3)
+    np.testing.assert_allclose(rho_p, expected_rho, rtol=0, atol=2e-4)
     # Displacing the surfaces vertically leaves the volume inside them unchanged.
     inner = (configuration.rho_1d > 0.1) & (configuration.rho_1d < 1.0)
     np.testing.assert_allclose(
         configuration.dvolume_drho[inner],
         4 * np.pi**2 * 3.0 * configuration.rho_1d[inner],
-        rtol=2e-2,
+        rtol=3e-3,
         atol=0,
     )
     # A plane in the last cell before the period, which wraps around to phi = 0.
@@ -371,5 +381,5 @@ def test_an_asymmetric_field_is_not_mirrored():
         rz.rho[inside],
         np.hypot(rz.R - 3.0, rz.Z - 0.1 * np.sin(nfp * phi_slice))[inside],
         rtol=0,
-        atol=2e-2,
+        atol=1.2e-2,
     )
