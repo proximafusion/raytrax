@@ -4,13 +4,23 @@ A symmetric equilibrium rotated toroidally is an equilibrium with `lasym` whose
 coefficients are known exactly, so the rotated beam has to deposit like the original.
 """
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from raytrax import Beam, RadialProfiles, trace
-from raytrax.equilibrium.interpolate import MagneticConfiguration
+from raytrax.equilibrium.interpolate import (
+    CylindricalGridResolution,
+    MagneticConfiguration,
+    VmecGridResolution,
+    build_magnetic_field_interpolator,
+    build_rho_interpolator,
+)
 from raytrax.examples import w7x
+from raytrax.tracer import solver
+from raytrax.tracer.buffers import Interpolators
+from tests import ray_paths
 
 _ROTATION = 0.23
 """Toroidal angle in rad, more than half a period of W7-X away from a symmetry plane."""
@@ -68,6 +78,7 @@ def test_a_rotated_equilibrium_deposits_like_the_original(
                 mode="X",
                 power=1e6,
             ),
+            ray_paths.FINE_STEPS,
         )
         for configuration, turn in (
             (w7x_magnetic_configuration, np.eye(3)),
@@ -76,17 +87,21 @@ def test_a_rotated_equilibrium_deposits_like_the_original(
     ]
 
     np.testing.assert_allclose(
-        results[1].absorbed_power_fraction,
-        results[0].absorbed_power_fraction,
-        rtol=0,
-        atol=1e-4,
-    )
-    np.testing.assert_allclose(
         results[1].deposition_rho_mean,
         results[0].deposition_rho_mean,
         rtol=0,
-        atol=5e-3,
+        atol=2e-4,
     )
+    differences = ray_paths.path_differences(results[1], results[0], rotation)
+    bounds = {
+        "length": 2e-4,  # m
+        "position": 2e-5,  # m
+        "B": 2e-4,  # T
+        "rho": 1e-4,
+        "optical_depth": 3e-2,  # steep where absorbed, out of a total of 7
+    }
+    for name, bound in bounds.items():
+        assert differences[name] < bound, (name, differences[name])
 
 
 def test_a_rotated_equilibrium_has_the_same_volume(
@@ -95,6 +110,51 @@ def test_a_rotated_equilibrium_has_the_same_volume(
     np.testing.assert_allclose(
         rotated_w7x_configuration.dvolume_drho,
         w7x_magnetic_configuration.dvolume_drho,
-        rtol=1e-6,
-        atol=1e-9,
+        rtol=1e-12,
+        atol=0,
     )
+
+
+def test_the_lasym_path_reproduces_a_symmetric_equilibrium(w7x_wout):
+    """Setting `lasym` with all other-parity coefficients zero changes neither B nor
+    rho in the plasma. 50 planes on the half period and 98 on the whole one have the
+    same spacing, so the nodes coincide."""
+    configurations = [
+        MagneticConfiguration.from_vmec_wout(
+            equilibrium,
+            grid=VmecGridResolution(cylindrical=CylindricalGridResolution(n_phi=n)),
+        )
+        for equilibrium, n in ((w7x_wout, 50), (_rotated(w7x_wout, 0.0), 98))
+    ]
+    rng = np.random.default_rng(0)
+    r = rng.uniform(4.6, 6.3, 20000)
+    phi = rng.uniform(-np.pi, np.pi, 20000)
+    z = rng.uniform(-1.0, 1.0, 20000)
+    position = jnp.array(np.stack([r * np.cos(phi), r * np.sin(phi), z], axis=-1))
+
+    symmetric, lasym = (_field_and_rho_at(c, position) for c in configurations)
+
+    plasma = symmetric[1] < 1
+    assert plasma.sum() > 1000
+    np.testing.assert_allclose(lasym[1], symmetric[1], rtol=0, atol=1e-10)
+    np.testing.assert_allclose(
+        lasym[0][plasma], symmetric[0][plasma], rtol=0, atol=1e-10
+    )
+
+
+def _field_and_rho_at(configuration: MagneticConfiguration, position: jax.Array):
+    """Cartesian B and rho at Cartesian positions, as the tracer evaluates them."""
+    interpolators = Interpolators(
+        magnetic_field=build_magnetic_field_interpolator(configuration),
+        rho=build_rho_interpolator(configuration),
+        electron_density=None,
+        electron_temperature=None,
+        is_stellarator_symmetric=configuration.is_stellarator_symmetric,
+    )
+    field = jax.vmap(
+        lambda x: solver._eval_magnetic_field(x, interpolators, configuration.nfp)
+    )(position)
+    rho = jax.vmap(lambda x: solver._eval_rho(x, interpolators, configuration.nfp))(
+        position
+    )
+    return np.asarray(field), np.asarray(rho)
