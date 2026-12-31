@@ -88,42 +88,50 @@ def _shkarofsky_sequence(
     q_max: int,
 ) -> list:
     """Compute F_{q+1/2} for q=0..q_max, see _sequence_values."""
-    return list(_sequence(psi, phi, q_max))
+    # Squaring phi loses the distinction between the two roots.
+    sign = jnp.where((jnp.real(phi) < 0) | (jnp.imag(phi) > 0), -1.0, 1.0)
+    return list(_sequence(psi, jnp.real(phi**2), q_max, sign))
+
+
+def _phi_from_phi2(phi2, sign):
+    """The physical root is positive real or negative imaginary."""
+    return sign * jnp.where(phi2 >= 0, 1.0, -1j) * jnp.sqrt(jnp.abs(phi2))
 
 
 @functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
-def _sequence(psi, phi, q_max: int) -> tuple:
+def _sequence(psi, phi2, q_max: int, sign=1.0) -> tuple:
     # One order more than needed, also without differentiation, so that the
     # values agree with those of _sequence_jvp: the downward recurrence starts
     # q_max + _DOWNWARD_EXTRA_ORDERS above the lowest order.
+    phi = _phi_from_phi2(phi2, sign)
     return tuple(_sequence_values(psi, phi, q_max + 1, keep=q_max + 1))
 
 
 @_sequence.defjvp
 def _sequence_jvp(q_max: int, primals, tangents):
-    """Derivatives from the orders themselves, so that differentiation does not run
-    through the series and recurrences of _sequence_values.
+    """Differentiate in phi² directly so we never differentiate sqrt at zero.
 
     By the Laplace integral, dF_{q+1/2}/dpsi = 2 psi (F_{q+3/2} - F_{q+1/2}) and
-    dF_{q+1/2}/dphi = 2 phi (F_{q-1/2} - F_{q+1/2}).
+    dF_{q+1/2}/d(phi²) = F_{q-1/2} - F_{q+1/2}.
     """
-    psi, phi = primals
-    psi_dot, phi_dot = tangents
-    orders = _sequence_values(psi, phi, q_max + 1)
+    psi, phi2, sign = primals
+    psi_dot, phi2_dot, _ = tangents
+    orders = _sequence_values(psi, _phi_from_phi2(phi2, sign), q_max + 1)
+    values = tuple(orders[:-1])
     p_dot = 2 * psi * psi_dot
-    phi2_dot = 2 * phi * phi_dot
+    # At phi² = 0 only q >= 2 have finite derivatives in phi². Mask the pole
+    # in the derivative coefficients so zero cotangents cannot produce 0 * inf.
+    orders[0] = jnp.where(phi2 == 0, 0.0, orders[0])
     # F_{-1/2} from eq. 26 at q = 1: psi² F_{3/2} = 1 + phi² F_{-1/2} + F_{1/2} / 2.
-    # At phi = 0 F_{1/2} itself diverges; the safe denominator only avoids 0/0.
-    safe_phi = jnp.where(phi == 0, 1.0, phi)
-    lower = (psi**2 * orders[1] - 1 - 0.5 * orders[0]) / safe_phi**2
-    values, values_dot = [], []
+    safe_phi2 = jnp.where(phi2 == 0, 1.0, phi2)
+    lower = (psi**2 * orders[1] - 1 - 0.5 * orders[0]) / safe_phi2
+    values_dot = []
     for q in range(q_max + 1):
-        values.append(orders[q])
         values_dot.append(
             (orders[q + 1] - orders[q]) * p_dot + (lower - orders[q]) * phi2_dot
         )
         lower = orders[q]
-    return tuple(values), tuple(values_dot)
+    return values, tuple(values_dot)
 
 
 def _sequence_values(
@@ -213,95 +221,7 @@ def _sequence_values(
     return list(jax.lax.optimization_barrier(orders))
 
 
-def _phi_from_phi2(phi2: jax.Array) -> jax.Array:
-    """Map real phi² = mu * alpha_s to phi on the physical branch (+sqrt or -i*sqrt)."""
-    return jnp.where(
-        phi2 >= 0.0,
-        jnp.sqrt(jnp.maximum(phi2, 0.0)) + 0j,
-        -1j * jnp.sqrt(jnp.maximum(-phi2, 0.0)),
-    )
-
-
 @functools.partial(jax.jit, static_argnames=["q_max"])
-def _shkarofsky_sequence_phi2(
-    psi: jax.Array,
-    phi2: jax.Array,
-    q_max: int,
-) -> list:
-    """Compute F_{q+1/2} for q=0..q_max from real (psi, phi²), differentiating in phi²."""
-    return list(_sequence_phi2(psi, phi2, q_max))
-
-
-@functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
-def _sequence_phi2(psi, phi2, q_max: int) -> tuple:
-    phi = _phi_from_phi2(phi2)
-    return tuple(_sequence_values(psi, phi, q_max + 1, keep=q_max + 1))
-
-
-@_sequence_phi2.defjvp
-def _sequence_phi2_jvp(q_max: int, primals, tangents):
-    """Derivatives in (psi, phi²), avoiding sqrt'(0) = inf at alpha_s = 0."""
-    psi, phi2 = primals
-    psi_dot, phi2_dot = tangents
-    orders = _sequence_values(psi, _phi_from_phi2(phi2), q_max + 1)
-    p_dot = 2 * psi * psi_dot
-    safe_phi2 = jnp.where(phi2 == 0, 1.0, phi2)
-    lower = (psi**2 * orders[1] - 1 - 0.5 * orders[0]) / safe_phi2
-    values, values_dot = [], []
-    for q in range(q_max + 1):
-        values.append(orders[q])
-        values_dot.append(
-            (orders[q + 1] - orders[q]) * p_dot + (lower - orders[q]) * phi2_dot
-        )
-        lower = orders[q]
-    return tuple(values), tuple(values_dot)
-
-
-@functools.partial(jax.custom_jvp, nondiff_argnums=(2,))
-def _sequence_dielectric(psi, phi2, q_max: int) -> tuple[jax.Array, jax.Array]:
-    """Compute F_{3/2} of the first phi² and F_{q>=2} of all in one vectorized call."""
-    orders = _sequence_values(psi, _phi_from_phi2(phi2), q_max + 1, keep=q_max + 1)
-    return orders[1][0], jnp.stack(orders[2:], axis=1)
-
-
-@_sequence_dielectric.defjvp
-def _sequence_dielectric_jvp(q_max: int, primals, tangents):
-    """JVP excluding F_{1/2} of s != 0 harmonics so alpha_s = 0 cannot poison VJP."""
-    psi, phi2 = primals
-    psi_dot, phi2_dot = tangents
-    orders = _sequence_values(psi, _phi_from_phi2(phi2), q_max + 1)
-    p_dot = 2 * psi * psi_dot
-    f1_0 = orders[1][0]
-    f1_0_dot = (orders[2][0] - orders[1][0]) * p_dot + (
-        orders[0][0] - orders[1][0]
-    ) * phi2_dot[0]
-    f_higher = jnp.stack(orders[2 : q_max + 1], axis=1)
-    f_higher_dot = jnp.stack(
-        [
-            (orders[q + 1] - orders[q]) * p_dot + (orders[q - 1] - orders[q]) * phi2_dot
-            for q in range(2, q_max + 1)
-        ],
-        axis=1,
-    )
-    return (f1_0, f_higher), (f1_0_dot, f_higher_dot)
-
-
-@functools.partial(jax.jit, static_argnames=["q_max"])
-def _shkarofsky_dielectric(
-    z: jax.Array,
-    mu: ScalarFloat,
-    n_par: ScalarFloat,
-    w: ScalarFloat,
-    w_c: ScalarFloat,
-    q_max: int,
-) -> tuple[jax.Array, jax.Array]:
-    """Compute F_{3/2}(z[0]) and F_{2+1/2..q_max+1/2}(z) in one call, with z[0] = 0."""
-    # psi is real, but a real dtype makes jax.vmap over the tensor slower.
-    psi = jnp.asarray(n_par * jnp.sqrt(mu / 2), jnp.complex128)
-    phi2 = jnp.asarray(mu * (n_par**2 / 2 - (1 - z * w_c / w)), jnp.float64)
-    return _sequence_dielectric(psi, phi2, q_max)
-
-
 def shkarofsky(
     z: ScalarFloat | jax.Array,
     mu: ScalarFloat,
@@ -340,7 +260,7 @@ def shkarofsky(
     Returns:
         List of length q_max + 1, where element i is F_{i+1/2}(z), shaped like z.
     """
-    psi = jnp.asarray(n_par * jnp.sqrt(mu / 2), jnp.float64)
+    psi = jnp.asarray(n_par * jnp.sqrt(mu / 2), jnp.complex128)
     phi2 = jnp.asarray(mu * (n_par**2 / 2 - (1 - z * w_c / w)), jnp.float64)
 
-    return _shkarofsky_sequence_phi2(psi, phi2, q_max)
+    return list(_sequence(psi, phi2, q_max))

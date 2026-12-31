@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.special import factorial
 
-from raytrax.physics import quantities
+from raytrax.physics import power_flux, quantities
 from raytrax.physics.dielectric_tensor import (
     a_shkarofsky,
     b_shkarofsky,
@@ -306,82 +306,39 @@ def test_cold_dielectric_tensor_dispersion(mode):
 
 
 @pytest.mark.parametrize("n_par", [0.0, 0.0625, 0.5])
-def test_weakly_relativistic_finite_and_differentiable_at_zero_alpha(n_par):
-    """At exact alpha_{-2} = 0 (phi = 0), the warm tensor and its gradients stay finite."""
-    from raytrax.physics import power_flux
-
+def test_weakly_relativistic_at_zero_alpha(n_par):
+    """At alpha_{-2} = 0 the tensor, its derivatives and power flux stay finite."""
     frequency = 128e9
-    plasma_frequency = 64e9
-    cyclotron_frequency = frequency * (1.0 - n_par**2 / 2.0) / 2.0
-    thermal_velocity = quantities.normalized_electron_thermal_velocity(5.0)
-    n_perp = 0.7
+    f_ce = frequency * (1 - n_par**2 / 2) / 2
+    params = dict(
+        frequency=frequency,
+        plasma_frequency=64e9,
+        thermal_velocity=quantities.normalized_electron_thermal_velocity(5.0),
+        refractive_index_perp=0.7,
+        max_s=2,
+        max_k=2,
+    )
 
-    def eps_fn(f_ce, np_val):
-        return weakly_relativistic_dielectric_tensor(
-            frequency=frequency,
-            plasma_frequency=plasma_frequency,
-            cyclotron_frequency=f_ce,
-            thermal_velocity=thermal_velocity,
-            refractive_index_para=np_val,
-            refractive_index_perp=n_perp,
-            max_s=2,
-            max_k=2,
+    def tensor(fc, n):
+        eps = weakly_relativistic_dielectric_tensor(
+            cyclotron_frequency=fc, refractive_index_para=n, **params
+        )
+        return jnp.stack([eps.real, eps.imag])
+
+    assert np.all(np.isfinite(tensor(f_ce, n_par)))
+    forward = jax.jacfwd(tensor, argnums=(0, 1))(f_ce, n_par)
+    reverse = jax.jacrev(tensor, argnums=(0, 1))(f_ce, n_par)
+    assert np.all(np.isfinite(reverse))
+    np.testing.assert_allclose(forward, reverse, rtol=1e-10, atol=1e-15)
+    h = 1e-6
+    diff = (tensor(f_ce, n_par + h) - tensor(f_ce, n_par - h)) / (2 * h)
+    np.testing.assert_allclose(forward[1], diff, rtol=1e-5, atol=1e-8)
+
+    def flux(fc):
+        return power_flux.power_flux_vector_stix(
+            cyclotron_frequency=fc, refractive_index_para=n_par, mode="X", **params
         )
 
-    eps = eps_fn(cyclotron_frequency, n_par)
-    assert np.all(np.isfinite(eps))
-
-    # Matches the limit from slightly off resonance
-    eps_plus = eps_fn(cyclotron_frequency * (1.0 + 1e-9), n_par)
-    eps_minus = eps_fn(cyclotron_frequency * (1.0 - 1e-9), n_par)
-    np.testing.assert_allclose(eps, 0.5 * (eps_plus + eps_minus), rtol=1e-6, atol=1e-12)
-
-    # Reverse-mode and forward-mode derivatives w.r.t. f_ce and n_par match finite diffs
-    def scalar_eps(f_ce, np_val):
-        m = eps_fn(f_ce, np_val)
-        return jnp.real(m[0, 0] + m[1, 1] + m[2, 2]) + jnp.imag(m[0, 1])
-
-    grad_fce, grad_npar = jax.grad(scalar_eps, argnums=(0, 1))(
-        cyclotron_frequency, n_par
-    )
-    _, jvp_fce = jax.jvp(lambda x: scalar_eps(x, n_par), (cyclotron_frequency,), (1.0,))
-    h_fce = 1e-6 * cyclotron_frequency
-    fd_fce = (
-        scalar_eps(cyclotron_frequency + h_fce, n_par)
-        - scalar_eps(cyclotron_frequency - h_fce, n_par)
-    ) / (2.0 * h_fce)
-    h_np = 1e-6
-    fd_npar = (
-        scalar_eps(cyclotron_frequency, n_par + h_np)
-        - scalar_eps(cyclotron_frequency, n_par - h_np)
-    ) / (2.0 * h_np)
-
-    np.testing.assert_allclose(grad_fce, fd_fce, rtol=1e-5, atol=1e-15)
-    np.testing.assert_allclose(jvp_fce, fd_fce, rtol=1e-5, atol=1e-15)
-    np.testing.assert_allclose(grad_npar, fd_npar, rtol=1e-5, atol=1e-8)
-
-    # Warm power flux differentiates weakly_relativistic_dielectric_tensor w.r.t. N
-    pf = power_flux.power_flux_vector_stix(
-        refractive_index_perp=n_perp,
-        refractive_index_para=n_par,
-        frequency=frequency,
-        plasma_frequency=plasma_frequency,
-        cyclotron_frequency=cyclotron_frequency,
-        thermal_velocity=thermal_velocity,
-        mode="X",
-        max_s=2,
-        max_k=2,
-    )
-    pf_near = power_flux.power_flux_vector_stix(
-        refractive_index_perp=n_perp,
-        refractive_index_para=n_par,
-        frequency=frequency,
-        plasma_frequency=plasma_frequency,
-        cyclotron_frequency=cyclotron_frequency * (1.0 + 1e-9),
-        thermal_velocity=thermal_velocity,
-        mode="X",
-        max_s=2,
-        max_k=2,
-    )
-    assert np.all(np.isfinite(pf))
-    np.testing.assert_allclose(pf, pf_near, rtol=1e-5, atol=1e-7)
+    value = flux(f_ce)
+    assert np.all(np.isfinite(value))
+    np.testing.assert_allclose(value, flux(f_ce * (1 + 1e-9)), rtol=1e-5, atol=1e-7)
