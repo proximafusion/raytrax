@@ -6,7 +6,7 @@ icon: lucide/magnet
 
 One of the inputs to Raytrax is a [`MagneticConfiguration`][raytrax.equilibrium.interpolate.MagneticConfiguration], which is a grid in cylindrical coordinates holding the values of the magnetic field $\vec{B}$, the effective minor radius $\rho$, and some other geometric quantities. Raytrax can compute this configuration from a magnetohydrodynamic (MHD) equilibrium.
 
-At present, Raytrax supports loading equilibria from the [VMEC++](https://proximafusion.github.io/vmecpp/) code, which is a modern implementation of the widely used VMEC code for computing stellarator equilibria.
+Raytrax loads equilibria from the [VMEC++](https://proximafusion.github.io/vmecpp/) code, a modern implementation of the widely used VMEC code for computing stellarator equilibria, or directly from fields on a cylindrical grid.
 
 !!! info
     Support for Tokamak equilibria is planned for a future release.
@@ -61,3 +61,20 @@ mag_conf = raytrax.MagneticConfiguration.from_vmec_wout(vmec_wout, grid=grid)
 ```
 
 The defaults (`n_r=95`, `n_z=105`, `n_phi=50`, `n_rho=40`, `n_theta=45`) are adequate for most stellarator geometries. The accuracy of the ray tracer is set by the cylindrical grid. Between its nodes, $\boldsymbol{B}$ and $\rho^2$ are interpolated with Catmull-Rom splines, which have continuous first derivatives, so gradients through the ray tracer are correct. Refining it costs memory and import time, which scale roughly as $n_r \cdot n_\phi \cdot n_z$. `n_rho` and `n_theta` only set the extent of the grid and have little effect on accuracy.
+
+### From fields on a grid
+
+Codes that solve for the field on a cylindrical grid, such as HINT, and vacuum fields from MAKEGRID need no Fourier representation: pass the arrays to [`from_cylindrical_grid`][raytrax.equilibrium.interpolate.MagneticConfiguration.from_cylindrical_grid].
+
+```python
+mag_conf = raytrax.MagneticConfiguration.from_cylindrical_grid(
+    r=r,  # uniformly spaced R nodes
+    phi=phi,  # [0, pi/nfp] or [0, 2 pi/nfp), see below
+    z=z,  # uniformly spaced, symmetric about Z = 0
+    magnetic_field=b_rphiz,  # (n_r, n_phi, n_z, 3): B_R, B_phi, B_Z in T
+    rho=rho,  # (n_r, n_phi, n_z), NaN where there is no flux label
+    nfp=nfp,
+)
+```
+
+With `phi` on the half field period $[0, \pi/n_{fp}]$ the configuration is taken to be stellarator symmetric; on the whole field period $[0, 2\pi/n_{fp})$ no symmetry is assumed. $\rho$ has to be supplied: a field on a grid carries no flux coordinates. For an MHD code it can come from any flux label, e.g. the toroidal flux enclosed by the pressure contours in HINT; for a vacuum field, from the flux surfaces of a VMEC equilibrium in that field.

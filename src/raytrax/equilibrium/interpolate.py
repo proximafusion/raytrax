@@ -6,6 +6,7 @@ field $B$ need to be extrapolated from toroidal coordinates ($\rho$, $\theta$, $
 to cylindrical coordinates ($r$, $\phi$, $z$).
 """
 
+import dataclasses
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from functools import partial
@@ -99,8 +100,9 @@ class MagneticConfiguration(SafetensorsMixin):
 
     Must be a tensor grid that is uniformly spaced along each axis, with at least 4
     nodes per axis: the field and $\rho$ are interpolated using only the first and
-    last node of each axis. For a stellarator the $\phi$ axis spans the fundamental
-    domain $[0, \pi/n_{fp}]$ and the $Z$ grid must be symmetric about $Z = 0$.
+    last node of each axis. With stellarator symmetry the $\phi$ axis spans the half
+    field period $[0, \pi/n_{fp}]$ and the $Z$ grid must be symmetric about $Z = 0$;
+    without it, it spans the field period $[0, 2\pi/n_{fp})$, the end excluded.
     """
 
     magnetic_field: jt.Float[jax.Array, "npoints 3"]
@@ -178,6 +180,79 @@ class MagneticConfiguration(SafetensorsMixin):
             dvolume_drho=dv_drho,
         )
 
+    @classmethod
+    def from_cylindrical_grid(
+        cls,
+        r: jt.Float[jax.Array, " n_r"],
+        phi: jt.Float[jax.Array, " n_phi"],
+        z: jt.Float[jax.Array, " n_z"],
+        magnetic_field: jt.Float[jax.Array, "n_r n_phi n_z 3"],
+        rho: jt.Float[jax.Array, "n_r n_phi n_z"],
+        nfp: int,
+        n_rho_profile: int = 200,
+        volume_oversampling: int = 3,
+    ) -> "MagneticConfiguration":
+        r"""Create a MagneticConfiguration from fields given on a cylindrical grid.
+
+        Use this for any source that provides $\boldsymbol{B}$ on a grid rather
+        than as a Fourier series: a 3D MHD code such as HINT, a vacuum field from
+        MAKEGRID, or arrays from anywhere else.
+
+        The `phi` axis determines the symmetry. On the half field period
+        $[0, \pi/n_{fp}]$, both ends included, the configuration is taken to be
+        stellarator symmetric. On the whole field period $[0, 2\pi/n_{fp})$, the
+        end excluded, as MAKEGRID and HINT store it, no symmetry is assumed.
+
+        Args:
+            r: Uniformly spaced major radius nodes, in m.
+            phi: Uniformly spaced toroidal angle nodes, in rad, starting at 0.
+            z: Uniformly spaced vertical nodes, in m, symmetric about $Z = 0$ for a
+                half field period.
+            magnetic_field: $(B_R, B_\phi, B_Z)$ at the nodes, in T. It has to be
+                finite everywhere a ray can go, inside the plasma and outside.
+            rho: Normalized effective minor radius at the nodes, 1 on the last closed
+                flux surface. NaN marks nodes without a flux label, which the
+                interpolation reads as $\rho = 1.1$: give values somewhat beyond 1
+                where possible, so that the outermost cells are not biased.
+            nfp: Number of field periods.
+            n_rho_profile: Number of points of the 1-D $dV/d\rho$ profile.
+            volume_oversampling: Refinement in $R$ and $Z$ of the grid on which the
+                enclosed volume is integrated.
+
+        Returns:
+            A MagneticConfiguration on the given grid.
+
+        Raises:
+            ValueError: If `phi` spans neither the half nor the whole field period.
+        """
+        period = 2 * np.pi / nfp
+        symmetric = np.allclose([phi[0], phi[-1]], [0.0, period / 2], atol=1e-6)
+        whole_period_end = phi[-1] + phi[1] - phi[0]
+        if not symmetric and not np.allclose(
+            [phi[0], whole_period_end], [0.0, period], atol=1e-6
+        ):
+            raise ValueError("The phi axis must span [0, pi/nfp] or [0, 2 pi/nfp).")
+        rphiz = jnp.stack(
+            jnp.meshgrid(*map(jnp.asarray, (r, phi, z)), indexing="ij"), axis=-1
+        )
+        rho_1d = jnp.linspace(0, 1, n_rho_profile)
+        # dV/drho needs the rho interpolator, which needs a configuration.
+        without_volume = cls(
+            rphiz=rphiz,
+            magnetic_field=jnp.asarray(magnetic_field),
+            rho=jnp.asarray(rho),
+            nfp=nfp,
+            is_stellarator_symmetric=symmetric,
+            rho_1d=rho_1d,
+            dvolume_drho=jnp.zeros_like(rho_1d),
+        )
+        return dataclasses.replace(
+            without_volume,
+            dvolume_drho=_volume_derivative_on_grid(
+                without_volume, rho_1d, volume_oversampling
+            ),
+        )
+
     def to_pyvista_grid(self) -> "pv.StructuredGrid":
         """Convert to a PyVista StructuredGrid in Cartesian coordinates.
 
@@ -207,6 +282,101 @@ class MagneticConfiguration(SafetensorsMixin):
         grid["absB"] = np.linalg.norm(B, axis=-1).flatten(order="F")
 
         return grid
+
+
+def _volume_derivative_on_grid(
+    magnetic_configuration: MagneticConfiguration,
+    rho_1d: jt.Float[jax.Array, " nrho_1d"],
+    oversampling: int,
+) -> jt.Float[jax.Array, " nrho_1d"]:
+    r"""$dV/d\rho$ of a stellarator configuration from its gridded $\rho$.
+
+    $\rho$ is interpolated as the ray tracer does on a grid `oversampling` times
+    finer in $R$ and $Z$, so that the deposited power is divided by the volume the
+    tracer sees.
+
+    Args:
+        magnetic_configuration: Configuration on a half or whole field period.
+        rho_1d: Radial grid from 0 to 1.
+        oversampling: Refinement of the integration grid in $R$ and $Z$.
+
+    Returns:
+        $dV/d\rho$ at `rho_1d`, in m$^3$.
+    """
+    rho_interpolator = build_rho_interpolator(magnetic_configuration)
+    rphiz = magnetic_configuration.rphiz
+    n_r, _, n_z = rphiz.shape[:3]
+    r = jnp.linspace(
+        rphiz[0, 0, 0, 0], rphiz[-1, 0, 0, 0], oversampling * (n_r - 1) + 1
+    )
+    z = jnp.linspace(
+        rphiz[0, 0, 0, 2], rphiz[0, 0, -1, 2], oversampling * (n_z - 1) + 1
+    )
+    r_mesh, z_mesh = jnp.meshgrid(r, z, indexing="ij")
+    area = r_mesh * _trapezoid_weights(r)[:, None] * _trapezoid_weights(z)
+    phi = rphiz[0, :, 0, 1]
+    if magnetic_configuration.is_stellarator_symmetric:
+        phi_weights = _trapezoid_weights(phi)
+        n_domains = 2 * magnetic_configuration.nfp
+    else:
+        phi_weights = jnp.full(phi.shape, phi[1] - phi[0])
+        n_domains = magnetic_configuration.nfp
+    area = area * n_domains
+
+    def plane(phi_and_weight: tuple[jax.Array, jax.Array]) -> jax.Array:
+        phi, phi_weight = phi_and_weight
+        rho = jax.vmap(jax.vmap(lambda ri, zi: rho_interpolator(ri, phi, zi)))(
+            r_mesh, z_mesh
+        )
+        # Each cell spreads its volume over the range of rho it spans, taking rho to
+        # be linear across it. Binning cell centres would be noisy for bins narrower
+        # than that range.
+        return phi_weight * _linear_cell_density(
+            rho_1d,
+            rho.ravel(),
+            _largest_step(rho, axis=0).ravel(),
+            _largest_step(rho, axis=1).ravel(),
+            area.ravel(),
+        )
+
+    return jnp.sum(jax.lax.map(plane, (phi, phi_weights)), axis=0)
+
+
+def _largest_step(f: jax.Array, axis: int) -> jax.Array:
+    """Larger of the differences to the two neighbours along `axis`.
+
+    Unlike a central difference this does not vanish at the cone of rho on the axis,
+    where the neighbours on both sides are larger.
+    """
+    step = jnp.abs(jnp.diff(f, axis=axis))
+    pad = [(0, 0)] * f.ndim
+    pad[axis] = (1, 0)
+    before = jnp.pad(step, pad, mode="edge")
+    pad[axis] = (0, 1)
+    after = jnp.pad(step, pad, mode="edge")
+    return jnp.maximum(before, after)
+
+
+def _linear_cell_density(
+    x: jax.Array, center: jax.Array, a: jax.Array, b: jax.Array, weight: jax.Array
+) -> jax.Array:
+    """Sum of the densities at `x` of cells whose value is linear across them.
+
+    A cell spans `a` along one axis and `b` along the other, so its values are
+    distributed as the sum of two uniform variables of widths `a` and `b` about
+    `center`: a trapezoid.
+    """
+    a = jnp.maximum(a, 1e-12)[None]
+    b = jnp.maximum(b, 1e-12)[None]
+    offset = x[:, None] - center[None]
+    overlap = jnp.minimum(offset + a / 2, b / 2) - jnp.maximum(offset - a / 2, -b / 2)
+    return jnp.sum(weight[None] * jnp.maximum(overlap, 0.0) / (a * b), axis=1)
+
+
+def _trapezoid_weights(axis: jax.Array) -> jax.Array:
+    """Trapezoidal quadrature weights on a uniformly spaced axis."""
+    weights = jnp.full(axis.shape, axis[1] - axis[0])
+    return weights.at[0].multiply(0.5).at[-1].multiply(0.5)
 
 
 @jt.jaxtyped(typechecker=typechecker)
@@ -293,14 +463,14 @@ def cylindrical_grid_for_equilibrium(
         (R, phi, Z, rho, B_R, B_phi, B_Z) where the magnetic field components
         are in cylindrical coordinates.
     """
-    if equilibrium.lasym:
-        raise NotImplementedError(
-            "Non stellarator symmetric equilibria are not supported yet."
-        )
     # Each node's flux coordinates are found by Newton on (R, Z)(rho, theta) in the
     # node's phi plane, so rho and B are exact at the nodes rather than interpolated
     # across a triangulation of a toroidal grid.
-    phis = jnp.linspace(0, jnp.pi / equilibrium.nfp, n_phi)
+    if equilibrium.lasym:
+        # The whole field period, the end excluded.
+        phis = jnp.linspace(0, 2 * jnp.pi / equilibrium.nfp, n_phi, endpoint=False)
+    else:
+        phis = jnp.linspace(0, jnp.pi / equilibrium.nfp, n_phi)
     rho_max = 1.2  # extend beyond the LCMS to allow extrapolation
     rho_theta_phi = jnp.stack(
         jnp.meshgrid(
@@ -326,16 +496,11 @@ def cylindrical_grid_for_equilibrium(
     xn = jnp.asarray(equilibrium.xn)[:, None]
     # R, Z and their phi derivatives: d/dphi exp(-i n phi) = -i n exp(-i n phi).
     # Newton only needs the first two, so it gets its own, cheaper spline.
+    rmn = _complex_coefficients(equilibrium.rmnc, equilibrium.rmns, -1j)
+    zmn = _complex_coefficients(equilibrium.zmns, equilibrium.zmnc, 1j)
     geometry = _ThetaHarmonics(
         knots=jnp.sqrt(jnp.linspace(0, 1, ns)),
-        coefficients=jnp.stack(
-            [
-                jnp.asarray(equilibrium.rmnc),
-                jnp.asarray(equilibrium.zmns),
-                -1j * xn * jnp.asarray(equilibrium.rmnc),
-                -1j * xn * jnp.asarray(equilibrium.zmns),
-            ]
-        ),
+        coefficients=jnp.stack([rmn, zmn, -1j * xn * rmn, -1j * xn * zmn]),
         xm=jnp.asarray(equilibrium.xm),
         xn=jnp.asarray(equilibrium.xn),
         m_max=int(np.max(equilibrium.xm)),
@@ -344,8 +509,12 @@ def cylindrical_grid_for_equilibrium(
         knots=jnp.sqrt(jnp.linspace(ds / 2, 1 - ds / 2, ns - 1)),
         coefficients=jnp.stack(
             [
-                jnp.asarray(equilibrium.bsupumnc)[:, 1:],
-                jnp.asarray(equilibrium.bsupvmnc)[:, 1:],
+                _complex_coefficients(equilibrium.bsupumnc, equilibrium.bsupumns, -1j)[
+                    :, 1:
+                ],
+                _complex_coefficients(equilibrium.bsupvmnc, equilibrium.bsupvmns, -1j)[
+                    :, 1:
+                ],
             ]
         ),
         xm=jnp.asarray(equilibrium.xm_nyq),
@@ -508,10 +677,11 @@ def _complete_plasma_nodes(
         )
 
     plasma = values[..., 0] <= 1 + _VACUUM_RAMP_WIDTH
-    stencil = _stencil_nodes(plasma.reshape(n_phi, *shape))
-    # The planes next to the first and the last are read mirrored as well, so a
-    # node of theirs and its mirror image have to be filled alike.
-    stencil[[1, -2]] |= stencil[[1, -2], :, ::-1]
+    stencil = _stencil_nodes(plasma.reshape(n_phi, *shape), equilibrium.lasym)
+    if not equilibrium.lasym:
+        # The planes next to the first and the last are read mirrored as well, so a
+        # node of theirs and its mirror image have to be filled alike.
+        stencil[[1, -2]] |= stencil[[1, -2], :, ::-1]
     lacking = stencil.reshape(n_phi, -1) & np.isnan(values[..., 1])
     rows = np.flatnonzero(lacking.any(axis=1))
     if rows.size:
@@ -533,7 +703,7 @@ def _complete_plasma_nodes(
         # The first and the last plane are their own mirror images. A node there can
         # have two nearest points that mirror each other, as on the midplane inside
         # the indentation of a bean, and takes the mean of their fields.
-        for plane in (0, n_phi - 1):
+        for plane in () if equilibrium.lasym else (0, n_phi - 1):
             mirrored = lacking[plane].reshape(shape)
             mirrored = mirrored & mirrored[:, ::-1]
             filled = values[plane, :, 1:4].reshape(*shape, 3)
@@ -542,17 +712,32 @@ def _complete_plasma_nodes(
     return values
 
 
-def _stencil_nodes(plasma: np.ndarray) -> np.ndarray:
+def _stencil_nodes(plasma: np.ndarray, lasym: bool) -> np.ndarray:
     """Nodes that the interpolation reads in a cell with a corner in `plasma`.
 
     These are the nodes within two of it along each axis of the (phi, R, Z) array.
     Beyond the first and the last plane the stencil reads the mirrored plane, with Z
-    reversed.
+    reversed, or if `lasym` the plane at the other end of the field period.
     """
-    extended = np.concatenate(
-        [plasma[2:0:-1, :, ::-1], plasma, plasma[-2:-4:-1, :, ::-1]]
-    )
+    if lasym:
+        before, after = plasma[-2:], plasma[:2]
+    else:
+        before, after = plasma[2:0:-1, :, ::-1], plasma[-2:-4:-1, :, ::-1]
+    extended = np.concatenate([before, plasma, after])
     return maximum_filter(extended, size=5, mode="constant")[2:-2]
+
+
+def _complex_coefficients(
+    main: jax.Array, other: jax.Array | None, factor: complex
+) -> jax.Array:
+    """Coefficients of a complex Fourier series that holds both parities.
+
+    Re[(c - i s) exp(i a)] = c cos(a) + s sin(a), and
+    Im[(s + i c) exp(i a)] = s sin(a) + c cos(a).
+    """
+    if other is None:
+        return jnp.asarray(main)
+    return jnp.asarray(main) + factor * jnp.asarray(other)
 
 
 @partial(
@@ -849,8 +1034,8 @@ def build_magnetic_field_interpolator(
     """Build a magnetic field interpolator from the magnetic configuration.
 
     For stellarators, interpolates (B_R, B_phi, B_Z) in cylindrical coordinates
-    (R, phi, Z) on the fundamental domain [0, pi/nfp]. For axisymmetric
-    equilibria, interpolates (B_R, B_phi, B_Z) as a function of (R, Z).
+    (R, phi, Z) on the half field period if the configuration is stellarator
+    symmetric, else on the whole one. For axisymmetric equilibria, interpolates (B_R, B_phi, B_Z) as a function of (R, Z).
     """
     # Stellarator symmetry: B_R(-phi, -Z) = -B_R(phi, Z), B_phi and B_Z are even.
     return _build_grid_interpolator(
@@ -867,7 +1052,7 @@ def build_rho_interpolator(
     """Build rho interpolator for the given magnetic configuration.
 
     For stellarators, interpolates rho in cylindrical coordinates (R, phi, Z) on
-    the fundamental domain [0, pi/nfp]. For axisymmetric equilibria, interpolates
+    the half or whole field period. For axisymmetric equilibria, interpolates
     rho as a function of (R, Z). The interpolant is that of rho^2, which is smooth
     through the magnetic axis.
     """
@@ -898,8 +1083,16 @@ def _build_grid_interpolator(
             square=square,
         )
     if not magnetic_configuration.is_stellarator_symmetric:
-        raise NotImplementedError(
-            "Non stellarator-symmetric equilibria not yet supported"
+        # Wrap the neighbouring planes around the field period, so that the stencil
+        # is periodic for every phi in [0, 2 pi/nfp).
+        step = jnp.array([0.0, rphiz[0, 1, 0, 1] - rphiz[0, 0, 0, 1], 0.0])
+        return GridInterpolator(
+            lower=rphiz[0, 0, 0] - step,
+            upper=rphiz[-1, -1, -1] + 2 * step,
+            f=jnp.concatenate([f[:, -1:], f, f[:, :2]], axis=1),
+            mirror_sign=mirror_sign,
+            fill=fill,
+            square=square,
         )
     return GridInterpolator(
         lower=rphiz[0, 0, 0],

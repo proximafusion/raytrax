@@ -81,10 +81,6 @@ def evaluate_rphiz_on_toroidal_grid(
     For rho > 1, each Fourier coefficient continues linearly with its radial slope
     at the LCMS, so the geometry is continuously differentiable across it.
     """
-    if equilibrium.lasym:
-        raise NotImplementedError(
-            "Non stellarator symmetric equilibria are not supported yet."
-        )
     rho = rho_theta_phi[:, 0, 0, 0]
     r = inverse_fourier_transform(
         fourier_coefficients=_extrapolated_coefficients(equilibrium.rmnc, rho),
@@ -100,8 +96,58 @@ def evaluate_rphiz_on_toroidal_grid(
         rho_theta_phi=rho_theta_phi,
         basis=FourierBasis.SIN,
     )
+    if equilibrium.lasym:
+        assert equilibrium.rmns is not None and equilibrium.zmnc is not None
+        r += inverse_fourier_transform(
+            fourier_coefficients=_extrapolated_coefficients(equilibrium.rmns, rho),
+            poloidal_mode_numbers=equilibrium.xm,
+            toroidal_mode_numbers=equilibrium.xn,
+            rho_theta_phi=rho_theta_phi,
+            basis=FourierBasis.SIN,
+        )
+        z += inverse_fourier_transform(
+            fourier_coefficients=_extrapolated_coefficients(equilibrium.zmnc, rho),
+            poloidal_mode_numbers=equilibrium.xm,
+            toroidal_mode_numbers=equilibrium.xn,
+            rho_theta_phi=rho_theta_phi,
+            basis=FourierBasis.COS,
+        )
     phi = rho_theta_phi[:, :, :, 2]
     return jnp.stack([r, phi, z], axis=-1)
+
+
+def _series_on_toroidal_grid(
+    cos: jax.Array | None,
+    sin: jax.Array | None,
+    s: jax.Array,
+    modes: tuple[jax.Array, jax.Array],
+    rho: jax.Array,
+    rho_theta_phi: jax.Array,
+    derivative: FourierDerivative = FourierDerivative.NO,
+) -> jax.Array:
+    """Sum of the cosine and sine series of a quantity.
+
+    A stellarator symmetric equilibrium has only one of the two: the other is None.
+    """
+    # R and B have the cosine series, Z the sine series in a symmetric equilibrium.
+    terms = [(cos, FourierBasis.COS), (sin, FourierBasis.SIN)]
+    values = [
+        inverse_fourier_transform(
+            fourier_coefficients=interpolate_coefficients_radially(
+                fourier_coefficients=jnp.asarray(coefficients),
+                normalized_toroidal_flux_in=s,
+                normalized_effective_radius_out=rho,
+            ),
+            poloidal_mode_numbers=modes[0],
+            toroidal_mode_numbers=modes[1],
+            rho_theta_phi=rho_theta_phi,
+            basis=basis,
+            derivative=derivative,
+        )
+        for coefficients, basis in terms
+        if coefficients is not None
+    ]
+    return jnp.sum(jnp.stack(values), axis=0)
 
 
 def _extrapolated_coefficients(
@@ -134,10 +180,6 @@ def evaluate_magnetic_field_on_toroidal_grid(
     For rho > 1, the magnetic field is extrapolated by holding it constant at the
     rho=1 value to provide smooth behavior at the plasma boundary.
     """
-    if equilibrium.lasym:
-        raise NotImplementedError(
-            "Non stellarator symmetric equilibria are not supported yet."
-        )
     ds = 1 / (equilibrium.ns - 1)
     s_half = jnp.linspace(ds / 2, 1 - ds / 2, equilibrium.ns - 1)
     s_full = jnp.linspace(0, 1, equilibrium.ns)
@@ -146,87 +188,36 @@ def evaluate_magnetic_field_on_toroidal_grid(
     # Clamp rho to [0, 1] for Fourier evaluation (will extrapolate for rho > 1 later)
     rho_clamped = jnp.clip(rho, 0.0, 1.0)
 
-    b_theta = inverse_fourier_transform(
-        fourier_coefficients=interpolate_coefficients_radially(
-            fourier_coefficients=jnp.asarray(equilibrium.bsupumnc[:, 1:]),
-            normalized_toroidal_flux_in=s_half,
-            normalized_effective_radius_out=rho_clamped,
-        ),
-        poloidal_mode_numbers=equilibrium.xm_nyq,
-        toroidal_mode_numbers=equilibrium.xn_nyq,
+    series = partial(
+        _series_on_toroidal_grid,
+        rho=rho_clamped,
         rho_theta_phi=rho_theta_phi,
-        basis=FourierBasis.COS,
     )
-    b_phi = inverse_fourier_transform(
-        fourier_coefficients=interpolate_coefficients_radially(
-            fourier_coefficients=jnp.asarray(equilibrium.bsupvmnc[:, 1:]),
-            normalized_toroidal_flux_in=s_half,
-            normalized_effective_radius_out=rho_clamped,
-        ),
-        poloidal_mode_numbers=equilibrium.xm_nyq,
-        toroidal_mode_numbers=equilibrium.xn_nyq,
-        rho_theta_phi=rho_theta_phi,
-        basis=FourierBasis.COS,
+    modes = (equilibrium.xm, equilibrium.xn)
+    modes_nyq = (equilibrium.xm_nyq, equilibrium.xn_nyq)
+    b_theta, b_phi = (
+        series(
+            cos=None if cos is None else cos[:, 1:],
+            sin=None if sin is None else sin[:, 1:],
+            s=s_half,
+            modes=modes_nyq,
+        )
+        for cos, sin in (
+            (equilibrium.bsupumnc, equilibrium.bsupumns),
+            (equilibrium.bsupvmnc, equilibrium.bsupvmns),
+        )
     )
-    r = inverse_fourier_transform(
-        fourier_coefficients=interpolate_coefficients_radially(
-            fourier_coefficients=jnp.asarray(equilibrium.rmnc),
-            normalized_toroidal_flux_in=s_full,
-            normalized_effective_radius_out=rho_clamped,
-        ),
-        poloidal_mode_numbers=equilibrium.xm,
-        toroidal_mode_numbers=equilibrium.xn,
-        rho_theta_phi=rho_theta_phi,
-        basis=FourierBasis.COS,
+    r_series = partial(
+        series, cos=equilibrium.rmnc, sin=equilibrium.rmns, s=s_full, modes=modes
     )
-    dr_dtheta = inverse_fourier_transform(
-        fourier_coefficients=interpolate_coefficients_radially(
-            fourier_coefficients=jnp.asarray(equilibrium.rmnc),
-            normalized_toroidal_flux_in=s_full,
-            normalized_effective_radius_out=rho_clamped,
-        ),
-        poloidal_mode_numbers=equilibrium.xm,
-        toroidal_mode_numbers=equilibrium.xn,
-        rho_theta_phi=rho_theta_phi,
-        basis=FourierBasis.COS,
-        derivative=FourierDerivative.POLOIDAL,
+    z_series = partial(
+        series, cos=equilibrium.zmnc, sin=equilibrium.zmns, s=s_full, modes=modes
     )
-    dz_dtheta = inverse_fourier_transform(
-        fourier_coefficients=interpolate_coefficients_radially(
-            fourier_coefficients=jnp.asarray(equilibrium.zmns),
-            normalized_toroidal_flux_in=s_full,
-            normalized_effective_radius_out=rho_clamped,
-        ),
-        poloidal_mode_numbers=equilibrium.xm,
-        toroidal_mode_numbers=equilibrium.xn,
-        rho_theta_phi=rho_theta_phi,
-        basis=FourierBasis.SIN,
-        derivative=FourierDerivative.POLOIDAL,
-    )
-    dr_dphi = inverse_fourier_transform(
-        fourier_coefficients=interpolate_coefficients_radially(
-            fourier_coefficients=jnp.asarray(equilibrium.rmnc),
-            normalized_toroidal_flux_in=s_full,
-            normalized_effective_radius_out=rho_clamped,
-        ),
-        poloidal_mode_numbers=equilibrium.xm,
-        toroidal_mode_numbers=equilibrium.xn,
-        rho_theta_phi=rho_theta_phi,
-        basis=FourierBasis.COS,
-        derivative=FourierDerivative.TOROIDAL,
-    )
-    dz_dphi = inverse_fourier_transform(
-        fourier_coefficients=interpolate_coefficients_radially(
-            fourier_coefficients=jnp.asarray(equilibrium.zmns),
-            normalized_toroidal_flux_in=s_full,
-            normalized_effective_radius_out=rho_clamped,
-        ),
-        poloidal_mode_numbers=equilibrium.xm,
-        toroidal_mode_numbers=equilibrium.xn,
-        rho_theta_phi=rho_theta_phi,
-        basis=FourierBasis.SIN,
-        derivative=FourierDerivative.TOROIDAL,
-    )
+    r = r_series()
+    dr_dtheta = r_series(derivative=FourierDerivative.POLOIDAL)
+    dz_dtheta = z_series(derivative=FourierDerivative.POLOIDAL)
+    dr_dphi = r_series(derivative=FourierDerivative.TOROIDAL)
+    dz_dphi = z_series(derivative=FourierDerivative.TOROIDAL)
     phi = rho_theta_phi[:, :, :, 2]
     # See eq. (3.68) of https://arxiv.org/abs/2502.04374
     dxyz_dtheta = jnp.stack(
