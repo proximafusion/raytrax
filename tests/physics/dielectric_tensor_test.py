@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.special import factorial
 
-from raytrax.physics import quantities
+from raytrax.physics import power_flux, quantities
 from raytrax.physics.dielectric_tensor import (
     a_shkarofsky,
     b_shkarofsky,
@@ -303,3 +303,42 @@ def test_cold_dielectric_tensor_dispersion(mode):
     # check that the matrix has a singular value
     print(s)
     np.testing.assert_allclose(s[-1], 0, rtol=0, atol=_MACHINE_PRECISION)
+
+
+@pytest.mark.parametrize("n_par", [0.0, 0.0625, 0.5])
+def test_weakly_relativistic_at_zero_alpha(n_par):
+    """At alpha_{-2} = 0 the tensor, its derivatives and power flux stay finite."""
+    frequency = 128e9
+    f_ce = frequency * (1 - n_par**2 / 2) / 2
+    params = dict(
+        frequency=frequency,
+        plasma_frequency=64e9,
+        thermal_velocity=quantities.normalized_electron_thermal_velocity(5.0),
+        refractive_index_perp=0.7,
+        max_s=2,
+        max_k=2,
+    )
+
+    def tensor(fc, n):
+        eps = weakly_relativistic_dielectric_tensor(
+            cyclotron_frequency=fc, refractive_index_para=n, **params
+        )
+        return jnp.stack([eps.real, eps.imag])
+
+    assert np.all(np.isfinite(tensor(f_ce, n_par)))
+    forward = jax.jacfwd(tensor, argnums=(0, 1))(f_ce, n_par)
+    reverse = jax.jacrev(tensor, argnums=(0, 1))(f_ce, n_par)
+    assert np.all(np.isfinite(reverse))
+    np.testing.assert_allclose(forward, reverse, rtol=1e-10, atol=1e-15)
+    h = 1e-6
+    diff = (tensor(f_ce, n_par + h) - tensor(f_ce, n_par - h)) / (2 * h)
+    np.testing.assert_allclose(forward[1], diff, rtol=1e-5, atol=1e-8)
+
+    def flux(fc):
+        return power_flux.power_flux_vector_stix(
+            cyclotron_frequency=fc, refractive_index_para=n_par, mode="X", **params
+        )
+
+    value = flux(f_ce)
+    assert np.all(np.isfinite(value))
+    np.testing.assert_allclose(value, flux(f_ce * (1 + 1e-9)), rtol=1e-5, atol=1e-7)

@@ -265,8 +265,8 @@ def test_shkarofsky_sequence_f72_reference_values():
 
 
 def test_high_orders_near_perpendicular():
-    """Compare every nonresonant order to its positive Laplace integral."""
-    detuning = np.array([0.03, 2.2, 104.397085740589, 500.0, 2.0e4])
+    """Compare orders q >= 2 to the Laplace integral, including zero detuning."""
+    detuning = np.array([0.0, 0.03, 2.2, 104.397085740589, 500.0, 2.0e4])
     for psi in (0.0, 0.049, 0.052, -0.15, 1.0):
         values = shkarofsky._shkarofsky_sequence(psi, -1j * np.sqrt(detuning), q_max=9)
         for q, actual in enumerate(values[2:], start=2):
