@@ -42,6 +42,16 @@ def interpolate_rz_slice(
     phi_vals = np.array(rphiz[0, :, 0, 1])
     z_vals = np.array(rphiz[0, 0, :, 2])
 
+    period = 2 * np.pi / magnetic_configuration.nfp
+    if not (
+        magnetic_configuration.is_axisymmetric
+        or magnetic_configuration.is_stellarator_symmetric
+    ):
+        # The grid ends one plane short of the period: close it.
+        phi_vals = np.append(phi_vals, period)
+        B_mag = np.concatenate([B_mag, B_mag[:, :1]], axis=1)
+        rho_3d = np.concatenate([rho_3d, rho_3d[:, :1]], axis=1)
+
     # Create interpolators
     interp_B = RegularGridInterpolator((r_vals, phi_vals, z_vals), B_mag)
     interp_rho = RegularGridInterpolator((r_vals, phi_vals, z_vals), rho_3d)
@@ -53,10 +63,9 @@ def interpolate_rz_slice(
     query_z = Z
     if magnetic_configuration.is_axisymmetric:
         phi = phi_vals[0]
-    elif magnetic_configuration.is_stellarator_symmetric:
-        period = 2 * np.pi / magnetic_configuration.nfp
+    else:
         phi = phi % period
-        if phi > period / 2:
+        if magnetic_configuration.is_stellarator_symmetric and phi > period / 2:
             phi = period - phi
             query_z = -Z
     points = np.stack([R.ravel(), np.full(R.size, phi), query_z.ravel()], axis=-1)

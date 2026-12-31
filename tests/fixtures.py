@@ -27,6 +27,10 @@ class TestWout:
     ns: int
     nfp: int
     lasym: bool = False
+    rmns: jax.Array | None = None
+    zmnc: jax.Array | None = None
+    bsupumns: jax.Array | None = None
+    bsupvmns: jax.Array | None = None
 
 
 @pytest.fixture
